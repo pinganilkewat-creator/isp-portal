@@ -169,11 +169,18 @@ say "Building the shared code, API, admin and portal"
 npm run build --silent
 say "Creating the database tables"
 npm run prisma:deploy -w @isp/api --silent
-if [ -n "$NEW_ADMIN_PASSWORD" ]; then
+# Create the first super admin whenever the database has none (also fixes a run that stopped halfway).
+ADMINS="$(cd apps/api && node --env-file=.env -e "const {PrismaClient}=require('@prisma/client');const d=new PrismaClient();d.staff.count({where:{role:'SUPER_ADMIN'}}).then(n=>{console.log(n);return d.\$disconnect()})")"
+if [ "$ADMINS" = 0 ]; then
   say "Creating the first super admin"
-  npm run db:seed --silent
-  sed -i 's/^SEED_ADMIN_PASSWORD=.*/SEED_ADMIN_PASSWORD=/' apps/api/.env
+  [ -n "$NEW_ADMIN_PASSWORD" ] || NEW_ADMIN_PASSWORD="$(openssl rand -base64 18 | tr -d '/+=' | cut -c1-16)"
+  (cd apps/api && P="$NEW_ADMIN_PASSWORD" node --env-file=.env -e "const b=require('bcryptjs');const {PrismaClient}=require('@prisma/client');const d=new PrismaClient();d.staff.upsert({where:{email:'admin@example.test'},update:{passwordHash:b.hashSync(process.env.P,12),role:'SUPER_ADMIN',isActive:true},create:{email:'admin@example.test',name:'Super Admin',role:'SUPER_ADMIN',passwordHash:b.hashSync(process.env.P,12)}}).then(()=>d.\$disconnect())")
+  # The seed also adds default settings; it never changes an existing admin.
+  SEED_ADMIN_PASSWORD="$NEW_ADMIN_PASSWORD" npm run db:seed --silent >/dev/null 2>&1 || true
+else
+  NEW_ADMIN_PASSWORD=""
 fi
+sed -i 's/^SEED_ADMIN_PASSWORD=.*/SEED_ADMIN_PASSWORD=/' apps/api/.env
 "${COMPOSE[@]}" restart freeradius >/dev/null
 
 # ── Services ─────────────────────────────────────────────────────────────
