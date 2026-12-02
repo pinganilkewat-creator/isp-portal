@@ -1,0 +1,54 @@
+# Local development infrastructure.
+#   docker compose up -d                    MariaDB + Redis
+#   docker compose --profile radius up -d   ... plus FreeRADIUS
+# GenieACS (+ MongoDB) is added in phase 4.
+services:
+  mariadb:
+    image: mariadb:11.4
+    restart: unless-stopped
+    # UTC is required: FreeRADIUS writes accounting times in the database time zone, the API reads them as UTC.
+    command: ["--default-time-zone=+00:00"]
+    environment:
+      MARIADB_ROOT_PASSWORD: ${DB_ROOT_PASSWORD:-isp_root_dev}
+      MARIADB_DATABASE: ${DB_NAME:-isp}
+      MARIADB_USER: ${DB_USER:-isp}
+      MARIADB_PASSWORD: ${DB_PASSWORD:-isp_dev_password}
+    ports:
+      - "3306:3306"
+    volumes:
+      - mariadb_data:/var/lib/mysql
+      - ./docker/mariadb/init.sql:/docker-entrypoint-initdb.d/01-init.sql:ro
+    healthcheck:
+      test: ["CMD", "healthcheck.sh", "--connect", "--innodb_initialized"]
+      interval: 10s
+      timeout: 5s
+      retries: 10
+
+  redis:
+    image: redis:7-alpine
+    restart: unless-stopped
+    ports:
+      - "6379:6379"
+    volumes:
+      - redis_data:/data
+
+  freeradius:
+    profiles: ["radius"]
+    build: ./docker/freeradius
+    restart: unless-stopped
+    command: ["-f", "-l", "stdout"]
+    environment:
+      RADIUS_DB_HOST: mariadb
+      RADIUS_DB_PASSWORD: ${DB_PASSWORD:-isp_dev_password}
+    # RADIUS sees routers by source IP, so on a Linux server use host networking instead
+    # (network_mode: host, RADIUS_DB_HOST: 127.0.0.1). Docker Desktop NAT hides router IPs.
+    ports:
+      - "1812:1812/udp"
+      - "1813:1813/udp"
+    depends_on:
+      mariadb:
+        condition: service_healthy
+
+volumes:
+  mariadb_data:
+  redis_data:

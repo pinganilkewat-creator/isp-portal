@@ -1,0 +1,1973 @@
+// ISP portal schema. One MariaDB database holds both the app tables and the
+// standard FreeRADIUS 3.x SQL tables, so FreeRADIUS reads what the app writes.
+
+generator client {
+  provider = "prisma-client-js"
+}
+
+datasource db {
+  provider = "mysql" // works with MariaDB
+  url      = env("DATABASE_URL")
+}
+
+// ─────────────────────────── Staff & customers ───────────────────────────
+
+enum StaffRole {
+  SUPER_ADMIN
+  BILLING
+  TECHNICIAN
+  SUPPORT
+  /// A sub-franchise login: sees only its own reseller's customers
+  RESELLER
+}
+
+model Staff {
+  id            String    @id @default(cuid())
+  email         String    @unique @db.VarChar(191)
+  name          String    @db.VarChar(120)
+  passwordHash  String    @db.VarChar(100)
+  role          StaffRole @default(SUPPORT)
+  isActive      Boolean   @default(true)
+  /// AES-256-GCM encrypted TOTP secret (see src/common/crypto.ts)
+  totpSecretEnc String?   @db.VarChar(255)
+  totpEnabled   Boolean   @default(false)
+  lastLoginAt   DateTime?
+  /// Set for RESELLER logins
+  resellerId    String?
+  /// Office the staff member works from; new customers they add go to this branch
+  branchId      String?
+  /// When set, this role's permissions replace the built-in role's
+  customRoleId  String?
+  createdAt     DateTime  @default(now())
+  updatedAt     DateTime  @updatedAt
+
+  reseller   Reseller?        @relation(fields: [resellerId], references: [id], onDelete: Restrict)
+  branch     Branch?          @relation(fields: [branchId], references: [id], onDelete: SetNull)
+  customRole CustomRole?      @relation(fields: [customRoleId], references: [id], onDelete: SetNull)
+  sessions   RefreshSession[]
+
+  @@map("staff")
+}
+
+enum CustomerStatus {
+  ACTIVE
+  SUSPENDED
+  EXPIRED
+  TERMINATED
+}
+
+model Customer {
+  id                 String         @id @default(cuid())
+  /// Human-friendly account number, e.g. C000123
+  code               String         @unique @db.VarChar(20)
+  fullName           String         @db.VarChar(120)
+  phone              String?        @db.VarChar(20)
+  email              String?        @db.VarChar(191)
+  address            String?        @db.VarChar(255)
+  /// Matches radcheck.username for this customer's PPPoE account
+  pppoeUsername      String         @unique @db.VarChar(64)
+  portalPasswordHash String?        @db.VarChar(100)
+  portalEnabled      Boolean        @default(true)
+  status             CustomerStatus @default(ACTIVE)
+  planId             String?
+  expiresAt          DateTime?
+  /// Fixed address sent as Framed-IP-Address
+  staticIp           String?        @unique @db.VarChar(15)
+  /// When set, only this router MAC (Calling-Station-Id) may log in
+  macAddress         String?        @db.VarChar(17)
+  /// True while the customer is over their plan's data cap and on the FUP speed
+  fupActive          Boolean        @default(false)
+  /// Start of the current usage cycle (data caps are counted from here)
+  cycleStartedAt     DateTime?
+  notes              String?        @db.Text
+  /// Money received but not yet used on an invoice
+  creditBalance      Decimal        @default(0) @db.Decimal(12, 2)
+  /// Location of the customer's premises (map)
+  lat                Float?
+  lng                Float?
+  /// The splitter / distribution box this customer's drop cable comes from, and its port
+  fiberNodeId        String?        @db.VarChar(30)
+  fiberPort          Int?
+  resellerId         String?
+  branchId           String?
+  createdAt          DateTime       @default(now())
+  updatedAt          DateTime       @updatedAt
+
+  plan            Plan?             @relation(fields: [planId], references: [id], onDelete: Restrict)
+  reseller        Reseller?         @relation(fields: [resellerId], references: [id], onDelete: Restrict)
+  branch          Branch?           @relation(fields: [branchId], references: [id], onDelete: SetNull)
+  contacts        CustomerContact[]
+  messages        CustomerMessage[]
+  renewalRequests RenewalRequest[]
+  sessions        RefreshSession[]
+  invoices        Invoice[]
+  payments        Payment[]
+  device          Device?
+  tickets         Ticket[]
+
+  @@index([status])
+  @@index([resellerId])
+  @@index([branchId])
+  @@index([planId])
+  @@index([expiresAt])
+  @@index([fiberNodeId])
+  @@map("customers")
+}
+
+// ─────────────────────────── Network ───────────────────────────
+
+/// A MikroTik router (RADIUS NAS). Its RADIUS secret lives only in the linked `nas` row,
+/// which FreeRADIUS reads; API credentials are encrypted here.
+model Router {
+  id               String    @id @default(cuid())
+  name             String    @unique @db.VarChar(64)
+  /// Source address of this router's RADIUS packets (NAS-IP-Address)
+  nasIp            String    @unique @db.VarChar(45)
+  coaPort          Int       @default(3799)
+  apiHost          String?   @db.VarChar(255)
+  apiPort          Int       @default(8728)
+  apiTls           Boolean   @default(false)
+  apiUsername      String?   @db.VarChar(64)
+  apiPasswordEnc   String?   @db.VarChar(255)
+  routerosVersion  String    @default("7") @db.VarChar(2)
+  location         String?   @db.VarChar(120)
+  isActive         Boolean   @default(true)
+  lastCheckAt      DateTime?
+  lastCheckOk      Boolean?
+  lastCheckMessage String?   @db.VarChar(255)
+  nasId            Int?      @unique
+  /// WireGuard tunnel to the portal server: fixed tunnel address and the router's key pair
+  wgTunnelIp       String?   @unique @db.VarChar(45)
+  wgPublicKey      String?   @db.VarChar(64)
+  wgPrivateKeyEnc  String?   @db.VarChar(255)
+  wgCreatedAt      DateTime?
+  createdAt        DateTime  @default(now())
+  updatedAt        DateTime  @updatedAt
+
+  nas Nas? @relation(fields: [nasId], references: [id], onDelete: SetNull)
+
+  @@map("routers")
+}
+
+enum ServiceType {
+  PPPOE
+  HOTSPOT
+}
+
+enum PlanAvailability {
+  ALL
+  ISP_ONLY
+  SELECTED
+}
+
+model Plan {
+  id                         String           @id @default(cuid())
+  name                       String           @unique @db.VarChar(80)
+  serviceType                ServiceType      @default(PPPOE)
+  downloadKbps               Int
+  uploadKbps                 Int
+  burstDownloadKbps          Int?
+  burstUploadKbps            Int?
+  burstThresholdDownloadKbps Int?
+  burstThresholdUploadKbps   Int?
+  burstTimeSec               Int?
+  validityDays               Int              @default(30)
+  price                      Decimal          @db.Decimal(10, 2)
+  /// Data cap per cycle in MB; null = unlimited
+  dataLimitMb                Int?
+  fupDownloadKbps            Int?
+  fupUploadKbps              Int?
+  ipPoolId                   String?
+  /// Simultaneous-Use
+  sharedUsers                Int              @default(1)
+  isActive                   Boolean          @default(true)
+  description                String?          @db.VarChar(255)
+  /// RADIUS group this plan writes (radgroupreply/radgroupcheck); "<group>_fup" holds the FUP speed
+  radiusGroup                String           @unique @db.VarChar(60)
+  /// Short code shown on lists, e.g. F100M
+  code                       String?          @unique @db.VarChar(12)
+  /// Who may sell this plan: everyone, ISP-level staff only, or the selected branches and resellers
+  availability               PlanAvailability @default(ALL)
+  createdAt                  DateTime         @default(now())
+  updatedAt                  DateTime         @updatedAt
+
+  ipPool    IpPool?    @relation(fields: [ipPoolId], references: [id], onDelete: SetNull)
+  customers Customer[]
+  invoices  Invoice[]
+  branches  Branch[]   @relation("PlanBranches")
+  resellers Reseller[] @relation("PlanResellers")
+
+  @@map("plans")
+}
+
+enum PoolPurpose {
+  /// A pool that exists on the routers (/ip pool); plans hand it out as Framed-Pool
+  DYNAMIC
+  /// A range the portal allocates fixed customer addresses from
+  STATIC
+}
+
+model IpPool {
+  id          String      @id @default(cuid())
+  /// For DYNAMIC pools this must match the /ip pool name on the routers
+  name        String      @unique @db.VarChar(64)
+  purpose     PoolPurpose @default(DYNAMIC)
+  rangeStart  String      @db.VarChar(15)
+  rangeEnd    String      @db.VarChar(15)
+  description String?     @db.VarChar(255)
+  createdAt   DateTime    @default(now())
+  updatedAt   DateTime    @updatedAt
+
+  plans Plan[]
+
+  @@map("ip_pools")
+}
+
+model RefreshSession {
+  id          String    @id @default(cuid())
+  subjectKind String    @db.VarChar(10) // "staff" | "customer"
+  staffId     String?
+  customerId  String?
+  /// sha256 of the refresh token; the raw token only lives in the httpOnly cookie
+  tokenHash   String    @unique @db.Char(64)
+  expiresAt   DateTime
+  revokedAt   DateTime?
+  userAgent   String?   @db.VarChar(255)
+  ip          String?   @db.VarChar(45)
+  createdAt   DateTime  @default(now())
+
+  staff    Staff?    @relation(fields: [staffId], references: [id], onDelete: Cascade)
+  customer Customer? @relation(fields: [customerId], references: [id], onDelete: Cascade)
+
+  @@index([staffId])
+  @@index([customerId])
+  @@map("refresh_sessions")
+}
+
+model AuditLog {
+  id         BigInt   @id @default(autoincrement())
+  actorKind  String   @db.VarChar(10) // "staff" | "customer" | "system"
+  actorId    String?  @db.VarChar(30)
+  actorLabel String?  @db.VarChar(191)
+  action     String   @db.VarChar(80) // e.g. "auth.login", "staff.update"
+  entityType String?  @db.VarChar(40)
+  entityId   String?  @db.VarChar(64)
+  meta       Json?
+  ip         String?  @db.VarChar(45)
+  createdAt  DateTime @default(now())
+
+  @@index([createdAt])
+  @@index([actorId])
+  @@index([action])
+  @@index([entityType, entityId])
+  @@map("audit_logs")
+}
+
+model Setting {
+  key         String   @id @db.VarChar(80)
+  value       Json
+  updatedById String?  @db.VarChar(30)
+  updatedAt   DateTime @updatedAt
+
+  @@map("settings")
+}
+
+// ─────────────────────────── FreeRADIUS 3.x tables ───────────────────────────
+// Column names and types follow raddb/mods-config/sql/main/mysql/schema.sql so
+// the stock FreeRADIUS queries work unchanged.
+
+model RadCheck {
+  id        Int    @id @default(autoincrement()) @db.UnsignedInt
+  username  String @default("") @db.VarChar(64)
+  attribute String @default("") @db.VarChar(64)
+  op        String @default("==") @db.Char(2)
+  value     String @default("") @db.VarChar(253)
+
+  @@index([username(length: 32)], map: "username")
+  @@map("radcheck")
+}
+
+model RadReply {
+  id        Int    @id @default(autoincrement()) @db.UnsignedInt
+  username  String @default("") @db.VarChar(64)
+  attribute String @default("") @db.VarChar(64)
+  op        String @default("=") @db.Char(2)
+  value     String @default("") @db.VarChar(253)
+
+  @@index([username(length: 32)], map: "username")
+  @@map("radreply")
+}
+
+model RadGroupCheck {
+  id        Int    @id @default(autoincrement()) @db.UnsignedInt
+  groupname String @default("") @db.VarChar(64)
+  attribute String @default("") @db.VarChar(64)
+  op        String @default("==") @db.Char(2)
+  value     String @default("") @db.VarChar(253)
+
+  @@index([groupname(length: 32)], map: "groupname")
+  @@map("radgroupcheck")
+}
+
+model RadGroupReply {
+  id        Int    @id @default(autoincrement()) @db.UnsignedInt
+  groupname String @default("") @db.VarChar(64)
+  attribute String @default("") @db.VarChar(64)
+  op        String @default("=") @db.Char(2)
+  value     String @default("") @db.VarChar(253)
+
+  @@index([groupname(length: 32)], map: "groupname")
+  @@map("radgroupreply")
+}
+
+model RadUserGroup {
+  id        Int    @id @default(autoincrement()) @db.UnsignedInt
+  username  String @default("") @db.VarChar(64)
+  groupname String @default("") @db.VarChar(64)
+  priority  Int    @default(1)
+
+  @@index([username(length: 32)], map: "username")
+  @@map("radusergroup")
+}
+
+model RadAcct {
+  radacctid           BigInt    @id @default(autoincrement())
+  acctsessionid       String    @default("") @db.VarChar(64)
+  acctuniqueid        String    @unique(map: "acctuniqueid") @default("") @db.VarChar(32)
+  username            String    @default("") @db.VarChar(64)
+  realm               String?   @default("") @db.VarChar(64)
+  nasipaddress        String    @default("") @db.VarChar(15)
+  nasportid           String?   @db.VarChar(32)
+  nasporttype         String?   @db.VarChar(32)
+  acctstarttime       DateTime? @db.DateTime(0)
+  acctupdatetime      DateTime? @db.DateTime(0)
+  acctstoptime        DateTime? @db.DateTime(0)
+  acctinterval        Int?
+  acctsessiontime     Int?      @db.UnsignedInt
+  acctauthentic       String?   @db.VarChar(32)
+  connectinfo_start   String?   @db.VarChar(128)
+  connectinfo_stop    String?   @db.VarChar(128)
+  acctinputoctets     BigInt?
+  acctoutputoctets    BigInt?
+  calledstationid     String    @default("") @db.VarChar(50)
+  callingstationid    String    @default("") @db.VarChar(50)
+  acctterminatecause  String    @default("") @db.VarChar(32)
+  servicetype         String?   @db.VarChar(32)
+  framedprotocol      String?   @db.VarChar(32)
+  framedipaddress     String    @default("") @db.VarChar(15)
+  framedipv6address   String    @default("") @db.VarChar(45)
+  framedipv6prefix    String    @default("") @db.VarChar(45)
+  framedinterfaceid   String    @default("") @db.VarChar(44)
+  delegatedipv6prefix String    @default("") @db.VarChar(45)
+  class               String?   @db.VarChar(64)
+
+  @@index([username], map: "username")
+  @@index([framedipaddress], map: "framedipaddress")
+  @@index([acctsessionid], map: "acctsessionid")
+  @@index([acctsessiontime], map: "acctsessiontime")
+  @@index([acctstarttime], map: "acctstarttime")
+  @@index([acctinterval], map: "acctinterval")
+  @@index([acctstoptime], map: "acctstoptime")
+  @@index([nasipaddress], map: "nasipaddress")
+  @@index([class], map: "class")
+  @@map("radacct")
+}
+
+model RadPostAuth {
+  id               Int      @id @default(autoincrement())
+  username         String   @default("") @db.VarChar(64)
+  pass             String   @default("") @db.VarChar(64)
+  reply            String   @default("") @db.VarChar(32)
+  authdate         DateTime @default(now()) @db.Timestamp(6)
+  class            String?  @db.VarChar(64)
+  /// Added by the portal's post-auth query (the attempted password is not stored)
+  nasipaddress     String   @default("") @db.VarChar(15)
+  callingstationid String   @default("") @db.VarChar(50)
+  replymessage     String   @default("") @db.VarChar(253)
+
+  @@index([username], map: "username")
+  @@index([authdate])
+  @@index([callingstationid])
+  @@index([class], map: "class")
+  @@map("radpostauth")
+}
+
+/// When each router last rebooted (Accounting-On/Off). FreeRADIUS 3.2's Simultaneous-Use query
+/// joins this table and ignores sessions from before the reload; without it the check errors and lets logins through.
+model NasReload {
+  nasipaddress String   @id @db.VarChar(15)
+  reloadtime   DateTime @db.DateTime(0)
+
+  @@map("nasreload")
+}
+
+/// RADIUS clients (MikroTik routers). FreeRADIUS loads these with read_clients = yes.
+model Nas {
+  id          Int     @id @default(autoincrement())
+  nasname     String  @db.VarChar(128)
+  shortname   String? @db.VarChar(32)
+  type        String  @default("other") @db.VarChar(30)
+  ports       Int?
+  secret      String  @default("secret") @db.VarChar(60)
+  server      String? @db.VarChar(64)
+  community   String? @db.VarChar(50)
+  description String? @default("RADIUS Client") @db.VarChar(200)
+
+  router Router?
+
+  @@index([nasname], map: "nasname")
+  @@map("nas")
+}
+
+// ─────────────────────────── Billing ───────────────────────────
+
+/// Atomic counters for invoice and receipt numbers.
+model Sequence {
+  name  String @id @db.VarChar(40)
+  value Int    @default(0)
+
+  @@map("sequences")
+}
+
+enum InvoiceKind {
+  /// Pays for the next plan period; applied to the expiry date once fully paid
+  RENEWAL
+  /// Anything else: installation, equipment, adjustments
+  MANUAL
+}
+
+enum InvoiceStatus {
+  UNPAID
+  PARTIAL
+  PAID
+  VOID
+}
+
+model Invoice {
+  id              String        @id @default(cuid())
+  number          String        @unique @db.VarChar(30)
+  customerId      String
+  kind            InvoiceKind
+  status          InvoiceStatus @default(UNPAID)
+  /// RENEWAL: the plan and length this invoice buys (snapshotted at issue time)
+  planId          String?
+  planName        String?       @db.VarChar(80)
+  periodDays      Int?
+  /// RENEWAL: the expiry date this invoice extends; one open renewal invoice per expiry date
+  renewsExpiry    DateTime?
+  /// RENEWAL: the period actually granted, set when the invoice is applied
+  periodStart     DateTime?
+  periodEnd       DateTime?
+  appliedAt       DateTime?
+  total           Decimal       @db.Decimal(12, 2)
+  amountPaid      Decimal       @default(0) @db.Decimal(12, 2)
+  dueDate         DateTime?
+  issuedAt        DateTime      @default(now())
+  paidAt          DateTime?
+  voidedAt        DateTime?
+  voidReason      String?       @db.VarChar(255)
+  notes           String?       @db.VarChar(500)
+  createdById     String?       @db.VarChar(30)
+  /// RENEWAL given on credit: the period was applied before payment, due by dueDate
+  creditGivenAt   DateTime?
+  creditGivenById String?       @db.VarChar(30)
+  /// Days of service given before payment; they come off the period this invoice buys when paid
+  creditGraceDays Int?
+
+  customer Customer      @relation(fields: [customerId], references: [id], onDelete: Restrict)
+  plan     Plan?         @relation(fields: [planId], references: [id], onDelete: SetNull)
+  items    InvoiceItem[]
+
+  @@index([customerId, status])
+  @@index([status, issuedAt])
+  @@index([kind, renewsExpiry])
+  @@index([creditGivenAt])
+  @@map("invoices")
+}
+
+model InvoiceItem {
+  id          String  @id @default(cuid())
+  invoiceId   String
+  description String  @db.VarChar(200)
+  quantity    Int     @default(1)
+  unitPrice   Decimal @db.Decimal(12, 2)
+  amount      Decimal @db.Decimal(12, 2)
+
+  invoice Invoice @relation(fields: [invoiceId], references: [id], onDelete: Cascade)
+
+  @@map("invoice_items")
+}
+
+enum PaymentMethod {
+  CASH
+  BANK
+  ESEWA
+  KHALTI
+  VOUCHER
+  OTHER
+}
+
+enum PaymentStatus {
+  /// Online payment started, not yet confirmed by the gateway
+  PENDING
+  COMPLETED
+  FAILED
+  /// A recorded payment reversed by staff before it was used
+  VOID
+}
+
+model Payment {
+  id           String        @id @default(cuid())
+  /// Set when the payment completes
+  receiptNo    String?       @unique @db.VarChar(30)
+  customerId   String
+  amount       Decimal       @db.Decimal(12, 2)
+  method       PaymentMethod
+  status       PaymentStatus @default(PENDING)
+  /// Bank reference, or the gateway's transaction code once confirmed
+  reference    String?       @db.VarChar(100)
+  /// Our id sent to the gateway (eSewa transaction_uuid, Khalti pidx)
+  gatewayId    String?       @unique @db.VarChar(64)
+  gatewayData  Json?
+  failedReason String?       @db.VarChar(255)
+  receivedById String?       @db.VarChar(30)
+  resellerId   String?
+  /// The customer's branch when the payment was made
+  branchId     String?       @db.VarChar(30)
+  notes        String?       @db.VarChar(500)
+  createdAt    DateTime      @default(now())
+  completedAt  DateTime?
+  voidedAt     DateTime?
+
+  customer Customer @relation(fields: [customerId], references: [id], onDelete: Restrict)
+  voucher  Voucher?
+
+  @@index([customerId, status])
+  @@index([status, method, createdAt])
+  @@index([completedAt])
+  @@index([receivedById, completedAt])
+  @@map("payments")
+}
+
+model VoucherBatch {
+  id          String    @id @default(cuid())
+  name        String    @db.VarChar(80)
+  value       Decimal   @db.Decimal(12, 2)
+  count       Int
+  expiresAt   DateTime?
+  createdById String?   @db.VarChar(30)
+  createdAt   DateTime  @default(now())
+
+  vouchers Voucher[]
+
+  @@map("voucher_batches")
+}
+
+enum VoucherStatus {
+  UNUSED
+  USED
+  DISABLED
+}
+
+/// A recharge card: redeeming it adds its value to the customer's credit.
+model Voucher {
+  id               String        @id @default(cuid())
+  /// 12 characters, stored without dashes
+  code             String        @unique @db.VarChar(20)
+  batchId          String
+  value            Decimal       @db.Decimal(12, 2)
+  status           VoucherStatus @default(UNUSED)
+  usedByCustomerId String?       @db.VarChar(30)
+  usedAt           DateTime?
+  paymentId        String?       @unique
+
+  batch   VoucherBatch @relation(fields: [batchId], references: [id], onDelete: Cascade)
+  payment Payment?     @relation(fields: [paymentId], references: [id], onDelete: SetNull)
+
+  @@index([batchId, status])
+  @@map("vouchers")
+}
+
+/// A sub-franchise. Collects cash from its own customers and pays the ISP from a prepaid wallet.
+model Reseller {
+  id                String   @id @default(cuid())
+  name              String   @unique @db.VarChar(120)
+  phone             String?  @db.VarChar(20)
+  email             String?  @db.VarChar(191)
+  address           String?  @db.VarChar(255)
+  /// Share of each collection the reseller keeps
+  commissionPercent Decimal  @default(0) @db.Decimal(5, 2)
+  walletBalance     Decimal  @default(0) @db.Decimal(12, 2)
+  /// Branch the reseller works under; null = directly under the ISP
+  branchId          String?
+  code              String?  @unique @db.VarChar(12)
+  isActive          Boolean  @default(true)
+  createdAt         DateTime @default(now())
+  updatedAt         DateTime @updatedAt
+
+  customers    Customer[]
+  staff        Staff[]
+  transactions ResellerTransaction[]
+  branch       Branch?               @relation(fields: [branchId], references: [id], onDelete: SetNull)
+  plans        Plan[]                @relation("PlanResellers")
+
+  @@map("resellers")
+}
+
+enum ResellerTxnType {
+  TOPUP
+  DEDUCTION
+  ADJUSTMENT
+}
+
+model ResellerTransaction {
+  id           String          @id @default(cuid())
+  resellerId   String
+  type         ResellerTxnType
+  /// Positive adds to the wallet, negative takes from it
+  amount       Decimal         @db.Decimal(12, 2)
+  balanceAfter Decimal         @db.Decimal(12, 2)
+  paymentId    String?         @db.VarChar(30)
+  note         String?         @db.VarChar(255)
+  createdById  String?         @db.VarChar(30)
+  createdAt    DateTime        @default(now())
+
+  reseller Reseller @relation(fields: [resellerId], references: [id], onDelete: Restrict)
+
+  @@index([resellerId, createdAt])
+  @@map("reseller_transactions")
+}
+
+// ─────────────────────────── ONTs (TR-069 / GenieACS) ───────────────────────────
+
+enum DataModel {
+  TR098
+  TR181
+}
+
+/// Where a vendor keeps each value in its TR-069 data model. `*` matches any instance number.
+model DeviceProfile {
+  id                  String    @id @default(cuid())
+  name                String    @unique @db.VarChar(80)
+  /// Case-insensitive regular expressions matched against DeviceID.Manufacturer / ProductClass
+  manufacturerPattern String    @db.VarChar(120)
+  productClassPattern String?   @db.VarChar(120)
+  dataModel           DataModel @default(TR098)
+  rxPowerPath         String?   @db.VarChar(255)
+  txPowerPath         String?   @db.VarChar(255)
+  /// dbm | mdbm (0.001 dBm) | uw (microwatts) | dw (0.1 microwatts)
+  rxUnit              String    @default("dbm") @db.VarChar(8)
+  wifi24SsidPath      String?   @db.VarChar(255)
+  wifi24PasswordPath  String?   @db.VarChar(255)
+  wifi5SsidPath       String?   @db.VarChar(255)
+  wifi5PasswordPath   String?   @db.VarChar(255)
+  hostsPath           String?   @db.VarChar(255)
+  pppUsernamePath     String?   @db.VarChar(255)
+  wanIpPath           String?   @db.VarChar(255)
+  /// PPPoE password on the WAN connection (write-only on most ONTs)
+  pppPasswordPath     String?   @db.VarChar(255)
+  /// WAN VLAN ID. `*` segments are filled from the chosen WAN connection's indexes.
+  wanVlanPath         String?   @db.VarChar(255)
+  uptimePath          String?   @db.VarChar(255)
+  /// Optical module temperature (°C)
+  temperaturePath     String?   @db.VarChar(255)
+  /// Higher wins when several profiles match
+  priority            Int       @default(0)
+  builtIn             Boolean   @default(false)
+  createdAt           DateTime  @default(now())
+  updatedAt           DateTime  @updatedAt
+
+  devices Device[]
+
+  @@map("device_profiles")
+}
+
+/// An ONT as last seen in GenieACS.
+model Device {
+  id              String    @id @default(cuid())
+  /// GenieACS device _id ("<OUI>-<ProductClass>-<Serial>")
+  acsId           String    @unique @db.VarChar(191)
+  serialNumber    String    @db.VarChar(64)
+  manufacturer    String    @db.VarChar(120)
+  oui             String    @db.VarChar(12)
+  productClass    String    @db.VarChar(120)
+  softwareVersion String?   @db.VarChar(120)
+  hardwareVersion String?   @db.VarChar(120)
+  lastInformAt    DateTime?
+  registeredAt    DateTime?
+  pppoeUsername   String?   @db.VarChar(64)
+  wanIp           String?   @db.VarChar(45)
+  rxPowerDbm      Float?
+  txPowerDbm      Float?
+  /// Value as the ONT reported it, before unit conversion
+  rxRaw           String?   @db.VarChar(40)
+  opticalAt       DateTime?
+  ssid24          String?   @db.VarChar(64)
+  ssid5           String?   @db.VarChar(64)
+  uptimeSec       Int?
+  temperatureC    Float?
+  /// TR098 | TR181
+  dataModel       String?   @db.VarChar(6)
+  tags            Json?
+  profileId       String?
+  customerId      String?   @unique
+  /// Set when the device disappears from GenieACS
+  missingSince    DateTime?
+  syncedAt        DateTime  @default(now())
+  createdAt       DateTime  @default(now())
+
+  profile  DeviceProfile?   @relation(fields: [profileId], references: [id], onDelete: SetNull)
+  customer Customer?        @relation(fields: [customerId], references: [id], onDelete: SetNull)
+  readings OpticalReading[]
+  tasks    DeviceTask[]
+  targets  CampaignTarget[]
+
+  @@index([serialNumber])
+  @@index([pppoeUsername])
+  @@index([rxPowerDbm])
+  @@index([lastInformAt])
+  @@map("devices")
+}
+
+model OpticalReading {
+  id       BigInt   @id @default(autoincrement())
+  deviceId String
+  rxDbm    Float
+  txDbm    Float?
+  at       DateTime @default(now())
+
+  device Device @relation(fields: [deviceId], references: [id], onDelete: Cascade)
+
+  @@index([deviceId, at])
+  @@map("optical_readings")
+}
+
+enum DeviceTaskStatus {
+  /// Accepted by GenieACS; runs at the device's next contact
+  QUEUED
+  DONE
+  /// The device reported a TR-069 fault
+  FAULT
+  /// We couldn't reach GenieACS
+  FAILED
+}
+
+model DeviceTask {
+  id         String           @id @default(cuid())
+  deviceId   String
+  type       String           @db.VarChar(30)
+  params     Json?
+  status     DeviceTaskStatus
+  acsTaskId  String?          @db.VarChar(64)
+  message    String?          @db.VarChar(255)
+  actorKind  String           @db.VarChar(10)
+  actorId    String?          @db.VarChar(30)
+  actorLabel String?          @db.VarChar(191)
+  createdAt  DateTime         @default(now())
+  finishedAt DateTime?
+
+  device Device @relation(fields: [deviceId], references: [id], onDelete: Cascade)
+
+  @@index([deviceId, createdAt])
+  @@map("device_tasks")
+}
+
+enum CampaignStatus {
+  DRAFT
+  RUNNING
+  PAUSED
+  DONE
+  CANCELLED
+}
+
+/// Rolls a firmware file out to matching ONTs, a batch at a time.
+model FirmwareCampaign {
+  id                  String         @id @default(cuid())
+  name                String         @db.VarChar(120)
+  /// GenieACS file name (its _id)
+  fileId              String         @db.VarChar(191)
+  targetVersion       String         @db.VarChar(120)
+  manufacturerPattern String         @db.VarChar(120)
+  productClassPattern String?        @db.VarChar(120)
+  status              CampaignStatus @default(DRAFT)
+  batchSize           Int            @default(10)
+  createdById         String?        @db.VarChar(30)
+  createdAt           DateTime       @default(now())
+  startedAt           DateTime?
+  finishedAt          DateTime?
+
+  targets CampaignTarget[]
+
+  @@map("firmware_campaigns")
+}
+
+enum TargetStatus {
+  PENDING
+  QUEUED
+  SUCCESS
+  FAILED
+  SKIPPED
+}
+
+model CampaignTarget {
+  id         String       @id @default(cuid())
+  campaignId String
+  deviceId   String
+  status     TargetStatus @default(PENDING)
+  attempts   Int          @default(0)
+  message    String?      @db.VarChar(255)
+  queuedAt   DateTime?
+  updatedAt  DateTime     @updatedAt
+
+  campaign FirmwareCampaign @relation(fields: [campaignId], references: [id], onDelete: Cascade)
+  device   Device           @relation(fields: [deviceId], references: [id], onDelete: Cascade)
+
+  @@unique([campaignId, deviceId])
+  @@index([campaignId, status])
+  @@map("campaign_targets")
+}
+
+/// Settings pushed to ONTs by GenieACS (as a provision + preset), e.g. inform interval or NTP server.
+model ProvisionTemplate {
+  id                  String    @id @default(cuid())
+  name                String    @unique @db.VarChar(60)
+  description         String?   @db.VarChar(255)
+  manufacturerPattern String?   @db.VarChar(120)
+  productClassPattern String?   @db.VarChar(120)
+  /// BOOTSTRAP = only on first contact or after a factory reset; ALWAYS = every session
+  trigger             String    @default("BOOTSTRAP") @db.VarChar(10)
+  /// [{ path, value, type }]
+  parameters          Json
+  enabled             Boolean   @default(true)
+  pushedAt            DateTime?
+  pushError           String?   @db.VarChar(255)
+  createdById         String?   @db.VarChar(30)
+  createdAt           DateTime  @default(now())
+  updatedAt           DateTime  @updatedAt
+
+  @@map("provision_templates")
+}
+
+// ─────────────────────────── Support tickets ───────────────────────────
+
+enum TicketStatus {
+  OPEN
+  IN_PROGRESS
+  WAITING_CUSTOMER
+  RESOLVED
+  CLOSED
+}
+
+enum TicketPriority {
+  LOW
+  NORMAL
+  HIGH
+  URGENT
+}
+
+model Ticket {
+  id              String         @id @default(cuid())
+  number          String         @unique @db.VarChar(30)
+  customerId      String?
+  subject         String         @db.VarChar(160)
+  /// NO_INTERNET | SLOW | WIFI | BILLING | RELOCATION | INSTALLATION | OTHER
+  category        String         @db.VarChar(20)
+  priority        TicketPriority @default(NORMAL)
+  status          TicketStatus   @default(OPEN)
+  /// PORTAL | PHONE | WALK_IN | SYSTEM
+  source          String         @db.VarChar(10)
+  assignedToId    String?        @db.VarChar(30)
+  /// Job progress: OPEN (anyone may take it) | ASSIGNED (offered, waiting to be accepted) | ACCEPTED | ONGOING | COMPLETED
+  workStatus      String         @default("OPEN") @db.VarChar(10)
+  assignedAt      DateTime?
+  acceptedAt      DateTime?
+  startedAt       DateTime?
+  completedAt     DateTime?
+  /// When the work should be done (a visit date), optional
+  scheduledFor    DateTime?
+  /// Where the work is (defaults to the customer's address)
+  site            String?        @db.VarChar(255)
+  createdKind     String         @db.VarChar(10)
+  createdById     String?        @db.VarChar(30)
+  dueAt           DateTime?
+  firstResponseAt DateTime?
+  resolvedAt      DateTime?
+  closedAt        DateTime?
+  createdAt       DateTime       @default(now())
+  updatedAt       DateTime       @updatedAt
+
+  customer Customer?       @relation(fields: [customerId], references: [id], onDelete: SetNull)
+  messages TicketMessage[]
+  workLog  TicketWorkLog[]
+
+  @@index([status, priority])
+  @@index([workStatus, assignedToId])
+  @@index([assignedToId, status])
+  @@index([customerId])
+  @@map("tickets")
+}
+
+/// Every step of a job: who assigned, accepted, declined, started, completed or noted it, when, and their remarks.
+model TicketWorkLog {
+  id       String   @id @default(cuid())
+  ticketId String
+  staffId  String?  @db.VarChar(30)
+  /// CREATED | ASSIGNED | ACCEPTED | DECLINED | STARTED | COMPLETED | REOPENED | NOTE
+  action   String   @db.VarChar(10)
+  remark   String?  @db.Text
+  /// Where the technician was when they did this step (from the field app)
+  lat      Float?
+  lng      Float?
+  at       DateTime @default(now())
+
+  ticket Ticket @relation(fields: [ticketId], references: [id], onDelete: Cascade)
+
+  @@index([ticketId, at])
+  @@index([staffId, at])
+  @@map("ticket_work_log")
+}
+
+model TicketMessage {
+  id         String   @id @default(cuid())
+  ticketId   String
+  /// staff | customer | system
+  authorKind String   @db.VarChar(10)
+  authorId   String?  @db.VarChar(30)
+  authorName String?  @db.VarChar(120)
+  body       String   @db.Text
+  /// Staff-only notes, never shown to the customer
+  internal   Boolean  @default(false)
+  createdAt  DateTime @default(now())
+
+  ticket Ticket @relation(fields: [ticketId], references: [id], onDelete: Cascade)
+
+  @@index([ticketId, createdAt])
+  @@map("ticket_messages")
+}
+
+// ─────────────────────────── New connections ───────────────────────────
+
+enum InstallStatus {
+  REQUESTED
+  SURVEYED
+  SCHEDULED
+  INSTALLED
+  ACTIVATED
+  CANCELLED
+}
+
+model Installation {
+  id           String        @id @default(cuid())
+  number       String        @unique @db.VarChar(30)
+  name         String        @db.VarChar(120)
+  phone        String        @db.VarChar(20)
+  address      String        @db.VarChar(255)
+  location     String?       @db.VarChar(120)
+  lat          Float?
+  lng          Float?
+  planId       String?
+  status       InstallStatus @default(REQUESTED)
+  assignedToId String?       @db.VarChar(30)
+  scheduledAt  DateTime?
+  installedAt  DateTime?
+  customerId   String?       @unique
+  notes        String?       @db.Text
+  cancelReason String?       @db.VarChar(255)
+  createdById  String?       @db.VarChar(30)
+  createdAt    DateTime      @default(now())
+  updatedAt    DateTime      @updatedAt
+
+  @@index([status, scheduledAt])
+  @@map("installations")
+}
+
+// ─────────────────────────── Inventory ───────────────────────────
+
+model InventoryItem {
+  id           String   @id @default(cuid())
+  sku          String   @unique @db.VarChar(40)
+  name         String   @db.VarChar(120)
+  /// ONT | ROUTER | CABLE | SPLITTER | CONNECTOR | OTHER
+  category     String   @db.VarChar(12)
+  unit         String   @default("pcs") @db.VarChar(8)
+  /// Serial-tracked items (ONTs, routers) are counted from their serials
+  trackSerials Boolean  @default(false)
+  /// Stock for non-serial items
+  quantity     Decimal  @default(0) @db.Decimal(12, 2)
+  reorderLevel Decimal  @default(0) @db.Decimal(12, 2)
+  unitCost     Decimal? @db.Decimal(12, 2)
+  createdAt    DateTime @default(now())
+  updatedAt    DateTime @updatedAt
+
+  serials   InventorySerial[]
+  movements StockMovement[]
+
+  @@map("inventory_items")
+}
+
+enum SerialStatus {
+  IN_STOCK
+  ASSIGNED
+  FAULTY
+  RETIRED
+}
+
+model InventorySerial {
+  id             String       @id @default(cuid())
+  itemId         String
+  serial         String       @unique @db.VarChar(64)
+  status         SerialStatus @default(IN_STOCK)
+  customerId     String?      @db.VarChar(30)
+  installationId String?      @db.VarChar(30)
+  assignedAt     DateTime?
+  note           String?      @db.VarChar(255)
+  createdAt      DateTime     @default(now())
+  updatedAt      DateTime     @updatedAt
+
+  item InventoryItem @relation(fields: [itemId], references: [id], onDelete: Restrict)
+
+  @@index([itemId, status])
+  @@index([customerId])
+  @@map("inventory_serials")
+}
+
+model StockMovement {
+  id             String   @id @default(cuid())
+  itemId         String
+  serial         String?  @db.VarChar(64)
+  /// Positive adds stock, negative removes it
+  change         Decimal  @db.Decimal(12, 2)
+  /// PURCHASE | ISSUE | RETURN | FAULTY | ADJUST
+  reason         String   @db.VarChar(10)
+  customerId     String?  @db.VarChar(30)
+  installationId String?  @db.VarChar(30)
+  note           String?  @db.VarChar(255)
+  staffId        String?  @db.VarChar(30)
+  createdAt      DateTime @default(now())
+
+  item InventoryItem @relation(fields: [itemId], references: [id], onDelete: Restrict)
+
+  @@index([itemId, createdAt])
+  @@map("stock_movements")
+}
+
+// ─────────────────────────── Notifications and incidents ───────────────────────────
+
+enum SmsStatus {
+  SENT
+  FAILED
+  SKIPPED
+  /// Prepared by the system, waiting for staff to press Send
+  PENDING
+  /// A prepared message staff decided not to send (or no longer needed)
+  DISCARDED
+}
+
+model SmsMessage {
+  id          String    @id @default(cuid())
+  /// SMS: 10-digit mobile; EMAIL: address; TELEGRAM: chat id; INAPP: customer code
+  toNumber    String    @db.VarChar(191)
+  /// SMS | EMAIL | TELEGRAM | INAPP
+  channel     String    @default("SMS") @db.VarChar(10)
+  /// Set for messages sent as part of a bulk message
+  broadcastId String?   @db.VarChar(30)
+  body        String    @db.Text
+  /// EXPIRY_REMINDER | EXPIRED | PAYMENT | OUTAGE | TICKET | ADMIN_ALERT | TEST | MANUAL
+  purpose     String    @db.VarChar(16)
+  customerId  String?   @db.VarChar(30)
+  /// Stops the same reminder going out twice (e.g. one expiry reminder per expiry date)
+  dedupeKey   String?   @unique @db.VarChar(191)
+  status      SmsStatus
+  provider    String    @db.VarChar(10)
+  providerRef String?   @db.VarChar(64)
+  error       String?   @db.VarChar(255)
+  createdAt   DateTime  @default(now())
+
+  @@index([createdAt])
+  @@index([customerId])
+  @@index([broadcastId])
+  @@map("sms_messages")
+}
+
+/// A message in the customer portal's Messages (event texts sent "in app", bulk messages, announcements).
+model CustomerMessage {
+  id         String    @id @default(cuid())
+  customerId String
+  /// EVENT | BROADCAST | ANNOUNCEMENT
+  kind       String    @db.VarChar(16)
+  title      String    @db.VarChar(120)
+  body       String    @db.Text
+  readAt     DateTime?
+  createdAt  DateTime  @default(now())
+
+  customer Customer @relation(fields: [customerId], references: [id], onDelete: Cascade)
+
+  @@index([customerId, createdAt])
+  @@map("customer_messages")
+}
+
+/// A notice shown in the customer portal (optionally as a banner) to all or some customers for a time.
+model Announcement {
+  id          String    @id @default(cuid())
+  title       String    @db.VarChar(120)
+  body        String    @db.Text
+  /// { planId?, branchId?, resellerId? }
+  audience    Json
+  banner      Boolean   @default(true)
+  startsAt    DateTime  @default(now())
+  endsAt      DateTime?
+  createdById String?   @db.VarChar(30)
+  removedAt   DateTime?
+  createdAt   DateTime  @default(now())
+
+  @@index([startsAt])
+  @@map("announcements")
+}
+
+/// A bulk message to a group of customers, sent in the background.
+model Broadcast {
+  id          String    @id @default(cuid())
+  title       String    @db.VarChar(120)
+  text        String    @db.Text
+  textNe      String?   @db.Text
+  language    String    @db.VarChar(4)
+  /// ["SMS","INAPP"]
+  channels    Json
+  audience    Json
+  quietHours  Boolean   @default(false)
+  /// QUEUED | RUNNING | DONE | CANCELLED
+  status      String    @default("QUEUED") @db.VarChar(10)
+  total       Int       @default(0)
+  sent        Int       @default(0)
+  failed      Int       @default(0)
+  skipped     Int       @default(0)
+  createdById String?   @db.VarChar(30)
+  createdAt   DateTime  @default(now())
+  finishedAt  DateTime?
+
+  @@index([createdAt])
+  @@map("broadcasts")
+}
+
+enum IncidentState {
+  OPEN
+  RESOLVED
+}
+
+/// A network alert from LibreNMS or Zabbix (or raised by staff).
+model Incident {
+  id            String        @id @default(cuid())
+  source        String        @db.VarChar(12)
+  /// Alert id from the monitoring system, to match the "recovered" message
+  externalId    String?       @db.VarChar(120)
+  host          String?       @db.VarChar(191)
+  title         String        @db.VarChar(255)
+  severity      String        @db.VarChar(12)
+  state         IncidentState @default(OPEN)
+  routerId      String?       @db.VarChar(30)
+  details       Json?
+  notifiedAt    DateTime?
+  notifiedCount Int           @default(0)
+  startedAt     DateTime      @default(now())
+  resolvedAt    DateTime?
+
+  @@unique([source, externalId])
+  @@index([state, startedAt])
+  @@map("incidents")
+}
+
+// ─────────────────────────── Branches, follow-up, targets ───────────────────────────
+
+/// An office or area. Customers and staff can belong to one; reports split by it.
+model Branch {
+  id        String   @id @default(cuid())
+  name      String   @unique @db.VarChar(80)
+  code      String?  @unique @db.VarChar(12)
+  address   String?  @db.VarChar(255)
+  phone     String?  @db.VarChar(20)
+  isActive  Boolean  @default(true)
+  createdAt DateTime @default(now())
+  updatedAt DateTime @updatedAt
+
+  customers Customer[]
+  staff     Staff[]
+  resellers Reseller[]
+  plans     Plan[]     @relation("PlanBranches")
+
+  @@map("branches")
+}
+
+enum ContactChannel {
+  CALL
+  SMS
+  VISIT
+  OTHER
+}
+
+enum ContactOutcome {
+  REACHED
+  NO_ANSWER
+  PROMISED
+  REFUSED
+  WRONG_NUMBER
+}
+
+/// A follow-up call, SMS or visit about payment or renewal. PROMISED carries a date.
+model CustomerContact {
+  id                 String         @id @default(cuid())
+  customerId         String
+  staffId            String?        @db.VarChar(30)
+  channel            ContactChannel
+  outcome            ContactOutcome
+  note               String?        @db.VarChar(500)
+  /// Nepal calendar day (stored as UTC midnight) the customer promised to pay by
+  promiseDate        DateTime?      @db.Date
+  /// Amount the customer promised to pay (null on older promises)
+  promiseAmount      Decimal?       @db.Decimal(12, 2)
+  /// Set when staff cancel the promise (e.g. recorded by mistake)
+  promiseCancelledAt DateTime?
+  invoiceId          String?        @db.VarChar(30)
+  promiseRemindedAt  DateTime?
+  createdAt          DateTime       @default(now())
+
+  customer Customer @relation(fields: [customerId], references: [id], onDelete: Cascade)
+
+  @@index([customerId, createdAt])
+  @@index([promiseDate])
+  @@index([staffId, createdAt])
+  @@map("customer_contacts")
+}
+
+enum RenewalRequestStatus {
+  OPEN
+  SCHEDULED
+  RENEWED
+  CLOSED
+}
+
+/// "Ask to renew" from the customer portal. Closes itself when the line is renewed.
+model RenewalRequest {
+  id                 String               @id @default(cuid())
+  customerId         String
+  status             RenewalRequestStatus @default(OPEN)
+  /// What the customer wrote
+  note               String?              @db.VarChar(500)
+  staffNote          String?              @db.VarChar(500)
+  scheduledFor       DateTime?
+  /// Expiry date when they asked; a later expiry means the line was renewed
+  expiresAtWhenAsked DateTime?
+  handledById        String?              @db.VarChar(30)
+  createdAt          DateTime             @default(now())
+  closedAt           DateTime?
+
+  customer Customer @relation(fields: [customerId], references: [id], onDelete: Cascade)
+
+  @@index([status, createdAt])
+  @@index([customerId])
+  @@map("renewal_requests")
+}
+
+enum TargetScope {
+  ISP
+  BRANCH
+  RESELLER
+  STAFF
+}
+
+/// Money to collect in a month. period is a month key such as "BS:2083-08" or "AD:2026-11".
+model Target {
+  id          String      @id @default(cuid())
+  scope       TargetScope
+  /// Branch, reseller or staff id; empty for ISP
+  refId       String      @default("") @db.VarChar(30)
+  period      String      @db.VarChar(12)
+  amount      Decimal     @db.Decimal(12, 2)
+  updatedById String?     @db.VarChar(30)
+  updatedAt   DateTime    @updatedAt
+
+  @@unique([scope, refId, period])
+  @@map("targets")
+}
+
+enum MoneyChangeKind {
+  CREDIT_GIVEN
+  PAYMENT_VOID
+  INVOICE_VOID
+  MANUAL_INVOICE
+  EXPIRY_SET
+  WALLET_TOPUP
+  WALLET_ADJUST
+}
+
+/// Money (or service time) changed by a person outside the normal pay-and-renew flow.
+model MoneyChange {
+  id         String          @id @default(cuid())
+  kind       MoneyChangeKind
+  /// Signed: negative = the ISP is owed or gave away money; 0 for date changes
+  amount     Decimal         @db.Decimal(12, 2)
+  staffId    String?         @db.VarChar(30)
+  customerId String?         @db.VarChar(30)
+  resellerId String?         @db.VarChar(30)
+  detail     String          @db.VarChar(500)
+  createdAt  DateTime        @default(now())
+
+  @@index([createdAt])
+  @@index([staffId, createdAt])
+  @@map("money_changes")
+}
+
+/// A staff role defined by the ISP: a named set of permissions (see PERMISSIONS in @isp/shared).
+model CustomRole {
+  id          String   @id @default(cuid())
+  name        String   @unique @db.VarChar(60)
+  permissions Json
+  createdAt   DateTime @default(now())
+  updatedAt   DateTime @updatedAt
+
+  staff Staff[]
+
+  @@map("custom_roles")
+}
+
+/// One-time SMS code a customer uses to set their portal password (first sign-in or forgotten password).
+model CustomerOtp {
+  id         String    @id @default(cuid())
+  customerId String    @db.VarChar(30)
+  codeHash   String    @db.VarChar(100)
+  expiresAt  DateTime
+  attempts   Int       @default(0)
+  usedAt     DateTime?
+  createdAt  DateTime  @default(now())
+
+  @@index([customerId, createdAt])
+  @@map("customer_otps")
+}
+
+/// Where to send signed event notifications (webhooks).
+model WebhookEndpoint {
+  id             String    @id @default(cuid())
+  url            String    @db.VarChar(500)
+  description    String?   @db.VarChar(200)
+  /// Event names to send; ["*"] = all
+  events         Json
+  /// HMAC signing secret, encrypted with APP_ENCRYPTION_KEY
+  secretEnc      String    @db.VarChar(255)
+  isActive       Boolean   @default(true)
+  /// Deliveries failed in a row (reset on success)
+  failing        Int       @default(0)
+  lastDeliveryAt DateTime?
+  lastStatus     String?   @db.VarChar(120)
+  createdById    String?   @db.VarChar(30)
+  createdAt      DateTime  @default(now())
+  updatedAt      DateTime  @updatedAt
+
+  deliveries WebhookDelivery[]
+
+  @@map("webhook_endpoints")
+}
+
+enum WebhookDeliveryStatus {
+  PENDING
+  SUCCESS
+  FAILED
+}
+
+model WebhookDelivery {
+  id            String                @id @default(cuid())
+  endpointId    String
+  event         String                @db.VarChar(60)
+  payload       Json
+  status        WebhookDeliveryStatus @default(PENDING)
+  attempts      Int                   @default(0)
+  nextAttemptAt DateTime              @default(now())
+  responseCode  Int?
+  error         String?               @db.VarChar(255)
+  durationMs    Int?
+  createdAt     DateTime              @default(now())
+  deliveredAt   DateTime?
+
+  endpoint WebhookEndpoint @relation(fields: [endpointId], references: [id], onDelete: Cascade)
+
+  @@index([status, nextAttemptAt])
+  @@index([endpointId, createdAt])
+  @@map("webhook_deliveries")
+}
+
+/// Read-only key for the /api/v1 API. Only a hash is stored; the key is shown once.
+model ApiKey {
+  id              String    @id @default(cuid())
+  name            String    @db.VarChar(80)
+  /// First characters, to recognise a key in lists
+  prefix          String    @unique @db.VarChar(16)
+  keyHash         String    @unique @db.VarChar(64)
+  scopes          Json
+  /// Empty = any address
+  allowedIps      Json
+  rateLimitPerMin Int       @default(60)
+  expiresAt       DateTime?
+  lastUsedAt      DateTime?
+  lastUsedIp      String?   @db.VarChar(45)
+  revokedAt       DateTime?
+  createdById     String?   @db.VarChar(30)
+  createdAt       DateTime  @default(now())
+
+  @@map("api_keys")
+}
+
+/// Logo, icon, favicon or sign-in background uploaded under Branding. Served publicly.
+model BrandAsset {
+  id        String   @id @default(cuid())
+  kind      String   @db.VarChar(20)
+  mime      String   @db.VarChar(40)
+  bytes     Bytes    @db.MediumBlob
+  size      Int
+  createdAt DateTime @default(now())
+
+  @@map("brand_assets")
+}
+
+// ─────────────────────────── Wallets ───────────────────────────
+
+enum WalletOwner {
+  ISP
+  BRANCH
+  RESELLER
+  STAFF
+}
+
+enum WalletStatus {
+  ACTIVE
+  SUSPENDED
+}
+
+/// Money held by the ISP, a branch, a reseller (prepaid float) or a staff member (cash they collected).
+model Wallet {
+  id              String       @id @default(cuid())
+  ownerType       WalletOwner
+  /// Branch, reseller or staff id; empty for the ISP's main wallet
+  ownerId         String       @default("") @db.VarChar(30)
+  name            String       @db.VarChar(120)
+  status          WalletStatus @default(ACTIVE)
+  balance         Decimal      @default(0) @db.Decimal(12, 2)
+  /// How far below zero it may go
+  creditLimit     Decimal      @default(0) @db.Decimal(12, 2)
+  /// Alert staff when the balance drops below this
+  lowBalanceAlert Decimal?     @db.Decimal(12, 2)
+  createdAt       DateTime     @default(now())
+  updatedAt       DateTime     @updatedAt
+
+  txns     WalletTxn[]
+  requests WalletRequest[]
+
+  @@unique([ownerType, ownerId])
+  @@map("wallets")
+}
+
+enum WalletTxnType {
+  TOPUP
+  TRANSFER_IN
+  TRANSFER_OUT
+  COLLECTION
+  REFUND
+  ADJUSTMENT
+  DAILY_CLOSE
+}
+
+model WalletTxn {
+  id             String        @id @default(cuid())
+  walletId       String
+  type           WalletTxnType
+  /// Signed: positive adds to the balance
+  amount         Decimal       @db.Decimal(12, 2)
+  balanceAfter   Decimal       @db.Decimal(12, 2)
+  counterpartyId String?       @db.VarChar(30)
+  paymentId      String?       @db.VarChar(30)
+  requestId      String?       @db.VarChar(30)
+  note           String?       @db.VarChar(255)
+  createdById    String?       @db.VarChar(30)
+  createdAt      DateTime      @default(now())
+
+  wallet Wallet @relation(fields: [walletId], references: [id], onDelete: Restrict)
+
+  @@index([walletId, createdAt])
+  @@index([createdAt])
+  @@map("wallet_txns")
+}
+
+enum WalletRequestKind {
+  TOPUP
+  CREDIT_LIMIT
+  DAILY_CLOSE
+}
+
+enum WalletRequestStatus {
+  PENDING
+  APPROVED
+  REJECTED
+}
+
+/// Something a wallet owner asks for that another person must approve.
+model WalletRequest {
+  id           String              @id @default(cuid())
+  walletId     String
+  kind         WalletRequestKind
+  /// Top-up amount, new credit limit, or cash counted at a daily close
+  amount       Decimal             @db.Decimal(12, 2)
+  /// Daily close: cash the system expected
+  expected     Decimal?            @db.Decimal(12, 2)
+  note         String?             @db.VarChar(255)
+  status       WalletRequestStatus @default(PENDING)
+  createdById  String?             @db.VarChar(30)
+  decidedById  String?             @db.VarChar(30)
+  decidedAt    DateTime?
+  decisionNote String?             @db.VarChar(255)
+  createdAt    DateTime            @default(now())
+
+  wallet Wallet @relation(fields: [walletId], references: [id], onDelete: Restrict)
+
+  @@index([status, createdAt])
+  @@map("wallet_requests")
+}
+
+/// A Huawei GPON OLT managed over SSH. Logins are encrypted with APP_ENCRYPTION_KEY; host keys are pinned.
+model Olt {
+  id                String    @id @default(cuid())
+  name              String    @unique @db.VarChar(64)
+  host              String    @db.VarChar(191)
+  sshPort           Int       @default(22)
+  model             String    @db.VarChar(16)
+  gponPorts         Int       @default(16)
+  /// Uplink for new VLANs, e.g. "0/9 0" (empty = don't touch uplinks)
+  uplinkPort        String    @default("") @db.VarChar(16)
+  username          String?   @db.VarChar(64)
+  passwordEnc       String?   @db.VarChar(255)
+  /// "SHA256:…" of the OLT's SSH host key
+  hostKeySha256     String?   @db.VarChar(80)
+  /// Reached through this router (SSH jump), else directly
+  viaRouterId       String?   @db.VarChar(30)
+  jumpHost          String?   @db.VarChar(191)
+  jumpPort          Int       @default(22)
+  jumpUsername      String?   @db.VarChar(64)
+  jumpPasswordEnc   String?   @db.VarChar(255)
+  jumpHostKeySha256 String?   @db.VarChar(80)
+  isActive          Boolean   @default(true)
+  /// UNKNOWN | ONLINE | OFFLINE | AUTH_FAILED | HOSTKEY_MISMATCH | NO_CREDENTIALS
+  status            String    @default("UNKNOWN") @db.VarChar(20)
+  lastPollAt        DateTime?
+  lastError         String?   @db.VarChar(300)
+  version           String?   @db.VarChar(80)
+  createdAt         DateTime  @default(now())
+  updatedAt         DateTime  @updatedAt
+
+  onts         OltOnt[]
+  autofind     OltAutofind[]
+  servicePorts OltServicePort[]
+  actions      OltAction[]
+
+  @@map("olts")
+}
+
+/// ONTs registered on an OLT, as last read by the poller.
+model OltOnt {
+  id          String   @id @default(cuid())
+  oltId       String
+  frame       Int
+  slot        Int
+  port        Int
+  ontId       Int
+  sn          String   @db.VarChar(16)
+  description String?  @db.VarChar(64)
+  runState    String   @db.VarChar(16)
+  configState String   @db.VarChar(16)
+  matchState  String   @db.VarChar(16)
+  customerId  String?  @db.VarChar(30)
+  lastSeenAt  DateTime @default(now())
+
+  olt Olt @relation(fields: [oltId], references: [id], onDelete: Cascade)
+
+  @@unique([oltId, frame, slot, port, ontId])
+  @@index([sn])
+  @@index([customerId])
+  @@map("olt_onts")
+}
+
+/// ONTs the OLT has found but which are not registered yet ("autofind").
+model OltAutofind {
+  id          String   @id @default(cuid())
+  oltId       String
+  frame       Int
+  slot        Int
+  port        Int
+  sn          String   @db.VarChar(16)
+  vendorId    String?  @db.VarChar(16)
+  equipmentId String?  @db.VarChar(40)
+  version     String?  @db.VarChar(40)
+  foundAt     String?  @db.VarChar(40)
+  seenAt      DateTime @default(now())
+
+  olt Olt @relation(fields: [oltId], references: [id], onDelete: Cascade)
+
+  @@unique([oltId, sn])
+  @@map("olt_autofind")
+}
+
+/// Service ports (tagged VLAN bindings) on an OLT, as last read.
+model OltServicePort {
+  id       String   @id @default(cuid())
+  oltId    String
+  index    Int
+  vlan     Int
+  frame    Int
+  slot     Int
+  port     Int
+  ontId    Int
+  gemport  Int
+  flowType String   @db.VarChar(16)
+  userVlan String   @db.VarChar(16)
+  state    String   @db.VarChar(10)
+  seenAt   DateTime @default(now())
+
+  olt Olt @relation(fields: [oltId], references: [id], onDelete: Cascade)
+
+  @@unique([oltId, index])
+  @@index([oltId, frame, slot, port, ontId])
+  @@map("olt_service_ports")
+}
+
+/// Every change made on an OLT from the portal, with the commands and what the OLT answered.
+model OltAction {
+  id         String   @id @default(cuid())
+  oltId      String
+  /// REGISTER | UPDATE_VLANS | REMOVE_VLANS | DEREGISTER | CREATE_VLAN | CREATE_PROFILE
+  kind       String   @db.VarChar(16)
+  sn         String?  @db.VarChar(16)
+  frame      Int?
+  slot       Int?
+  port       Int?
+  ontId      Int?
+  vlans      Json
+  customerId String?  @db.VarChar(30)
+  transcript String   @db.MediumText
+  ok         Boolean
+  error      String?  @db.VarChar(300)
+  staffId    String?  @db.VarChar(30)
+  createdAt  DateTime @default(now())
+
+  olt Olt @relation(fields: [oltId], references: [id], onDelete: Cascade)
+
+  @@index([oltId, createdAt])
+  @@index([sn])
+  @@map("olt_actions")
+}
+
+/// Something the portal pings every minute: a router, an OLT, or a device staff added (switch, server…).
+model MonitorTarget {
+  id          String    @id @default(cuid())
+  /// ROUTER | OLT | CUSTOM
+  kind        String    @db.VarChar(8)
+  /// The router or OLT id (for ROUTER / OLT)
+  refId       String?   @db.VarChar(30)
+  name        String    @db.VarChar(64)
+  host        String    @db.VarChar(191)
+  /// SWITCH | SERVER | AP | OTHER (custom devices)
+  deviceType  String?   @db.VarChar(10)
+  enabled     Boolean   @default(true)
+  /// UP | DOWN | UNKNOWN
+  state       String    @default("UNKNOWN") @db.VarChar(8)
+  since       DateTime  @default(now())
+  failures    Int       @default(0)
+  lastCheckAt DateTime?
+  lastRttMs   Float?
+  note        String?   @db.VarChar(255)
+  createdAt   DateTime  @default(now())
+
+  events MonitorEvent[]
+
+  @@unique([kind, refId])
+  @@map("monitor_targets")
+}
+
+/// A device going down or coming back up.
+model MonitorEvent {
+  id       String   @id @default(cuid())
+  targetId String
+  /// UP | DOWN
+  state    String   @db.VarChar(8)
+  at       DateTime @default(now())
+  detail   String?  @db.VarChar(255)
+
+  target MonitorTarget @relation(fields: [targetId], references: [id], onDelete: Cascade)
+
+  @@index([at])
+  @@index([targetId, at])
+  @@map("monitor_events")
+}
+
+/// An IP network the ISP manages (IP address management).
+model IpNetwork {
+  id          String   @id @default(cuid())
+  cidr        String   @unique @db.VarChar(43)
+  /// CUSTOMER | MANAGEMENT | INFRASTRUCTURE | P2P | PUBLIC | OTHER
+  role        String   @db.VarChar(16)
+  gateway     String?  @db.VarChar(45)
+  vlan        Int?
+  description String?  @db.VarChar(255)
+  isActive    Boolean  @default(true)
+  createdAt   DateTime @default(now())
+
+  reservations IpReservation[]
+
+  @@map("ip_networks")
+}
+
+/// An address set aside by hand (a server, a switch, a customer not using a static pool…).
+model IpReservation {
+  id        String   @id @default(cuid())
+  networkId String
+  address   String   @db.VarChar(45)
+  label     String   @db.VarChar(80)
+  note      String?  @db.VarChar(255)
+  createdBy String?  @db.VarChar(30)
+  createdAt DateTime @default(now())
+
+  network IpNetwork @relation(fields: [networkId], references: [id], onDelete: Cascade)
+
+  @@unique([networkId, address])
+  @@map("ip_reservations")
+}
+
+// ─────────────────────────── Telegram bots ───────────────────────────
+
+/// A Telegram bot the ISP owns. The token is encrypted (APP_ENCRYPTION_KEY).
+model TelegramBot {
+  id            String   @id @default(cuid())
+  name          String   @db.VarChar(80)
+  botUsername   String?  @db.VarChar(64)
+  tokenEnc      String   @db.VarChar(255)
+  /// Last 4 characters, for display
+  tokenTail     String   @db.VarChar(8)
+  /// Telegram sends this back in X-Telegram-Bot-Api-Secret-Token on every webhook call
+  webhookSecret String   @db.VarChar(64)
+  isActive      Boolean  @default(true)
+  /// webhook | polling | off
+  mode          String   @default("off") @db.VarChar(10)
+  /// Long-polling position (getUpdates offset)
+  updateOffset  BigInt   @default(0)
+  lastError     String?  @db.VarChar(300)
+  createdAt     DateTime @default(now())
+  updatedAt     DateTime @updatedAt
+
+  rules NotificationRule[]
+
+  @@map("telegram_bots")
+}
+
+/// Which bot posts a task, to which chat (and forum topic), when.
+model NotificationRule {
+  id                String    @id @default(cuid())
+  taskKey           String    @unique @db.VarChar(32)
+  taskLabel         String    @db.VarChar(80)
+  botId             String?
+  chatId            String    @default("") @db.VarChar(40)
+  threadId          Int?
+  isEnabled         Boolean   @default(false)
+  /// "HH:MM" Nepal time for the daily digest, null = events only
+  scheduleTime      String?   @db.VarChar(5)
+  powerThresholdDbm Decimal   @default(-27.00) @db.Decimal(5, 2)
+  lastRunAt         DateTime?
+  updatedAt         DateTime  @updatedAt
+
+  bot TelegramBot? @relation(fields: [botId], references: [id], onDelete: SetNull)
+
+  @@map("notification_rules")
+}
+
+/// Every Telegram message sent, and every command received.
+model NotificationLog {
+  id             String   @id @default(cuid())
+  taskKey        String   @db.VarChar(32)
+  /// outbound | inbound_command
+  direction      String   @db.VarChar(16)
+  botId          String?  @db.VarChar(30)
+  chatId         String?  @db.VarChar(40)
+  messageSummary String   @db.VarChar(500)
+  /// sent | failed | ignored
+  status         String   @db.VarChar(8)
+  errorMessage   String?  @db.VarChar(300)
+  createdAt      DateTime @default(now())
+
+  @@index([createdAt])
+  @@index([taskKey, createdAt])
+  @@map("notification_logs")
+}
+
+/// GenieACS faults, copied at each sync (the live list is read from GenieACS when it answers).
+model AcsFault {
+  /// GenieACS fault _id: "<device id>:<channel>"
+  id          String   @id @db.VarChar(255)
+  acsDeviceId String   @db.VarChar(191)
+  channel     String   @db.VarChar(64)
+  code        String   @db.VarChar(64)
+  message     String   @db.Text
+  detail      String?  @db.Text
+  timestamp   DateTime
+  retries     Int      @default(0)
+  firstSeenAt DateTime @default(now())
+
+  @@index([acsDeviceId])
+  @@index([timestamp])
+  @@map("acs_faults")
+}
+
+// ─────────────────────────── Fibre network map ───────────────────────────
+
+/// A point in the fibre plant: POP, OLT, pole, joint closure, splitter or distribution box (FDB/FAT).
+model FiberNode {
+  id         String   @id @default(cuid())
+  /// POP | OLT | POLE | CLOSURE | SPLITTER | FDB
+  kind       String   @db.VarChar(10)
+  name       String   @db.VarChar(80)
+  lat        Float
+  lng        Float
+  /// The node that feeds this one (upstream), and which of its ports
+  parentId   String?
+  parentPort Int?
+  /// For OLT nodes: the OLT in the portal. For first-level splitters: the PON port, e.g. 0/1/3
+  oltId      String?  @db.VarChar(30)
+  ponPort    String?  @db.VarChar(12)
+  /// Output ports of a splitter or box (2, 4, 8, 16, 32, 64)
+  ratio      Int?
+  note       String?  @db.VarChar(255)
+  createdAt  DateTime @default(now())
+  updatedAt  DateTime @updatedAt
+
+  parent   FiberNode?  @relation("FiberTree", fields: [parentId], references: [id], onDelete: SetNull)
+  children FiberNode[] @relation("FiberTree")
+  linksOut FiberLink[] @relation("LinkFrom")
+  linksIn  FiberLink[] @relation("LinkTo")
+
+  @@index([parentId])
+  @@map("fiber_nodes")
+}
+
+/// A cable between two nodes, drawn as a line on the map.
+model FiberLink {
+  id        String   @id @default(cuid())
+  fromId    String
+  toId      String
+  cores     Int      @default(12)
+  /// Bends between the two ends: [[lat, lng], …]
+  path      Json?
+  lengthM   Float?
+  label     String?  @db.VarChar(80)
+  createdAt DateTime @default(now())
+
+  from FiberNode @relation("LinkFrom", fields: [fromId], references: [id], onDelete: Cascade)
+  to   FiberNode @relation("LinkTo", fields: [toId], references: [id], onDelete: Cascade)
+
+  @@index([fromId])
+  @@index([toId])
+  @@map("fiber_links")
+}
+
+// ─────────────────────────── Field app ───────────────────────────
+
+/// Photos and customer signatures a technician adds to a job.
+model JobFile {
+  id             String   @id @default(cuid())
+  ticketId       String?  @db.VarChar(30)
+  installationId String?  @db.VarChar(30)
+  /// PHOTO | SIGNATURE
+  kind           String   @db.VarChar(10)
+  caption        String?  @db.VarChar(120)
+  fileName       String   @db.VarChar(80)
+  mime           String   @db.VarChar(40)
+  size           Int
+  lat            Float?
+  lng            Float?
+  staffId        String?  @db.VarChar(30)
+  createdAt      DateTime @default(now())
+
+  @@index([ticketId])
+  @@index([installationId])
+  @@map("job_files")
+}
+
+/// A plan change set for later: on a date, or when the current period ends.
+model ScheduledPlanChange {
+  id          String    @id @default(cuid())
+  customerId  String    @db.VarChar(30)
+  fromPlanId  String?   @db.VarChar(30)
+  toPlanId    String    @db.VarChar(30)
+  applyAt     DateTime
+  /// True when it was set for "at expiry" (applyAt is the expiry at the time it was scheduled)
+  atExpiry    Boolean   @default(false)
+  /// PENDING | APPLIED | CANCELLED | FAILED
+  status      String    @default("PENDING") @db.VarChar(10)
+  note        String?   @db.VarChar(255)
+  error       String?   @db.VarChar(255)
+  createdById String?   @db.VarChar(30)
+  createdAt   DateTime  @default(now())
+  appliedAt   DateTime?
+
+  @@index([status, applyAt])
+  @@index([customerId])
+  @@map("scheduled_plan_changes")
+}
+
+// ─────────────────────────── Customer equipment ───────────────────────────
+
+/// One piece of our equipment a customer has (or had): ONT/router by serial, or drop wire by metres.
+model CustomerEquipment {
+  id                String    @id @default(cuid())
+  customerId        String    @db.VarChar(30)
+  /// ONT | ROUTER | DROP_WIRE | OTHER
+  kind              String    @db.VarChar(10)
+  itemId            String?   @db.VarChar(30)
+  itemName          String?   @db.VarChar(120)
+  serial            String?   @db.VarChar(64)
+  /// Metres for drop wire, 1 for a device
+  quantity          Decimal   @default(1) @db.Decimal(10, 2)
+  /// WITH_CUSTOMER | REPLACED | COLLECTED | FAULTY | LOST | CHARGED | WIRE_LEFT | WIRE_REMOVED
+  status            String    @default("WITH_CUSTOMER") @db.VarChar(14)
+  /// True when the serial is not in our stock records (customer's own, or from before the portal)
+  outsideStock      Boolean   @default(false)
+  issuedAt          DateTime  @default(now())
+  issuedById        String?   @db.VarChar(30)
+  closedAt          DateTime?
+  closedById        String?   @db.VarChar(30)
+  remark            String?   @db.VarChar(500)
+  replacedById      String?   @db.VarChar(30)
+  invoiceId         String?   @db.VarChar(30)
+  /// The pickup job (ticket) it is on, if any
+  ticketId          String?   @db.VarChar(30)
+  createdAt         DateTime  @default(now())
+  updatedAt         DateTime  @updatedAt
+
+  events CustomerEquipmentEvent[]
+
+  @@index([customerId, status])
+  @@index([status])
+  @@index([serial])
+  @@index([ticketId])
+  @@map("customer_equipment")
+}
+
+/// Everything that happened to a piece of equipment: given, replaced, collected, lost, charged, notes.
+model CustomerEquipmentEvent {
+  id          String   @id @default(cuid())
+  equipmentId String
+  customerId  String   @db.VarChar(30)
+  /// ISSUED | REPLACED | COLLECTED | FAULTY | LOST | CHARGED | WIRE_LEFT | WIRE_REMOVED | PICKUP | NOTE | REOPENED
+  action      String   @db.VarChar(14)
+  remark      String?  @db.VarChar(500)
+  staffId     String?  @db.VarChar(30)
+  lat         Float?
+  lng         Float?
+  at          DateTime @default(now())
+
+  equipment CustomerEquipment @relation(fields: [equipmentId], references: [id], onDelete: Cascade)
+
+  @@index([customerId, at])
+  @@map("customer_equipment_events")
+}

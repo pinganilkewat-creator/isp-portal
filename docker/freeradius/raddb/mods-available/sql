@@ -1,0 +1,46 @@
+# SQL module: FreeRADIUS reads radcheck/radreply/radgroup*/radusergroup and the
+# nas table (routers), and writes radacct/radpostauth, all in the portal database.
+sql {
+	dialect = "mysql"
+	driver = "rlm_sql_${dialect}"
+
+	mysql {
+		warnings = auto
+	}
+
+	server = $ENV{RADIUS_DB_HOST}
+	port = 3306
+	login = "isp"
+	password = $ENV{RADIUS_DB_PASSWORD}
+	radius_db = "isp"
+
+	acct_table1 = "radacct"
+	acct_table2 = "radacct"
+	postauth_table = "radpostauth"
+	authcheck_table = "radcheck"
+	groupcheck_table = "radgroupcheck"
+	authreply_table = "radreply"
+	groupreply_table = "radgroupreply"
+	usergroup_table = "radusergroup"
+
+	delete_stale_sessions = yes
+
+	# Load routers from the nas table at startup. Restart FreeRADIUS after adding a router.
+	read_clients = yes
+	client_table = "nas"
+
+	group_attribute = "SQL-Group"
+
+	pool {
+		start = ${thread[pool].start_servers}
+		min = ${thread[pool].min_spare_servers}
+		max = ${thread[pool].max_servers}
+		spare = ${thread[pool].max_spare_servers}
+		uses = 0
+		retry_delay = 30
+		lifetime = 0
+		idle_timeout = 60
+	}
+
+	$INCLUDE ${modconfdir}/${.:name}/main/${dialect}/queries.conf
+}

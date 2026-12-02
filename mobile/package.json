@@ -1,0 +1,14 @@
+{
+  "name": "isp-mobile",
+  "private": true,
+  "description": "Android shells for the customer app (My Internet) and the technician app (ISP Field). They open the live portal URL.",
+  "type": "module",
+  "scripts": {
+    "build": "node build.mjs"
+  },
+  "dependencies": {
+    "@capacitor/android": "8.6.3",
+    "@capacitor/cli": "8.6.3",
+    "@capacitor/core": "8.6.3"
+  }
+}

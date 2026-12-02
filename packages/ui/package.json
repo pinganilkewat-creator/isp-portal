@@ -1,0 +1,19 @@
+{
+  "name": "@isp/ui",
+  "version": "0.1.0",
+  "private": true,
+  "description": "React building blocks shared by the admin app and customer portal (consumed as source by Vite)",
+  "type": "module",
+  "main": "./src/index.ts",
+  "types": "./src/index.ts",
+  "exports": {
+    ".": "./src/index.ts"
+  },
+  "dependencies": {
+    "@isp/shared": "*",
+    "lucide-react": "^0.525.0"
+  },
+  "peerDependencies": {
+    "react": "^19.0.0"
+  }
+}

@@ -1,0 +1,16 @@
+# One template for the four GenieACS services:
+#   systemctl enable --now genieacs@cwmp genieacs@nbi genieacs@fs genieacs@ui
+[Unit]
+Description=GenieACS %i
+After=network-online.target docker.service
+Wants=network-online.target
+
+[Service]
+User=genieacs
+EnvironmentFile=/opt/genieacs/genieacs.env
+ExecStart=/usr/bin/genieacs-%i
+Restart=always
+RestartSec=5
+
+[Install]
+WantedBy=multi-user.target

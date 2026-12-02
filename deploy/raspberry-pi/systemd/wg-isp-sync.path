@@ -1,0 +1,9 @@
+# Watches the WireGuard config the portal writes and reloads the tunnel when it changes.
+[Unit]
+Description=Reload WireGuard when the ISP portal changes its tunnels
+
+[Path]
+PathChanged=/var/lib/isp-portal/wireguard/wg-isp.conf
+
+[Install]
+WantedBy=multi-user.target

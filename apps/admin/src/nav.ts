@@ -1,0 +1,103 @@
+import type { Permission } from '@isp/shared';
+import {
+  Activity,
+  BadgeDollarSign,
+  Bell,
+  Boxes,
+  Building2,
+  Cable,
+  CalendarClock,
+  ChartColumn,
+  ClipboardCheck,
+  CreditCard,
+  Gauge,
+  HandCoins,
+  Hourglass,
+  Inbox,
+  KeyRound,
+  LayoutDashboard,
+  LifeBuoy,
+  ListChecks,
+  Network,
+  PhoneCall,
+  Router,
+  ScrollText,
+  Settings,
+  ShieldCheck,
+  Store,
+  TrendingUp,
+  UserCheck,
+  Users,
+  UsersRound,
+  Wallet,
+  HeartPulse,
+  BarChart3,
+  Smartphone,
+  Map,
+  RadioTower,
+  Zap,
+  Server,
+  Wrench,
+  Wifi,
+  PackageCheck,
+  type LucideIcon,
+} from 'lucide-react';
+
+export interface NavItem {
+  to: string;
+  label: string;
+  icon: LucideIcon;
+  permission?: Permission;
+  /** Build phase that delivers this screen. Undefined = available now. */
+  phase?: number;
+  group: 'main' | 'reports' | 'network' | 'admin';
+}
+
+export const NAV: NavItem[] = [
+  { to: '/', label: 'Dashboard', icon: LayoutDashboard, group: 'main' },
+  { to: '/customers', label: 'Customers', icon: UsersRound, permission: 'customers.read', group: 'main' },
+  { to: '/sessions', label: 'Active sessions', icon: Activity, permission: 'network.read', group: 'main' },
+  { to: '/billing', label: 'Billing', icon: CreditCard, permission: 'billing.read', group: 'main' },
+  { to: '/promises', label: 'Promises to pay', icon: HandCoins, permission: 'billing.read', group: 'main' },
+  { to: '/wallets', label: 'Wallet & Recharge', icon: Wallet, permission: 'billing.read', group: 'main' },
+  { to: '/notifications', label: 'Notifications', icon: Bell, permission: 'messages.send', group: 'main' },
+  { to: '/field', label: 'Field app (phone)', icon: Smartphone, permission: 'tickets.read', group: 'main' },
+  { to: '/jobs', label: 'My jobs', icon: Wrench, permission: 'tickets.write', group: 'main' },
+  { to: '/tickets', label: 'Tickets', icon: LifeBuoy, permission: 'tickets.read', group: 'main' },
+  { to: '/installations', label: 'New connections', icon: Cable, permission: 'tickets.read', group: 'main' },
+
+  { to: '/reports', label: 'Collections', icon: ChartColumn, permission: 'reports.read', group: 'reports' },
+  { to: '/reports/did-not-renew', label: 'Did not renew', icon: PhoneCall, permission: 'reports.read', group: 'reports' },
+  { to: '/reports/renewal-requests', label: 'Renewal requests', icon: Inbox, permission: 'reports.read', group: 'reports' },
+  { to: '/reports/outstanding', label: 'Outstanding by age', icon: Hourglass, permission: 'reports.read', group: 'reports' },
+  { to: '/reports/forecast', label: 'Collections forecast', icon: CalendarClock, permission: 'reports.read', group: 'reports' },
+  { to: '/reports/revenue', label: 'Branch & reseller revenue', icon: BadgeDollarSign, permission: 'reports.read', group: 'reports' },
+  { to: '/reports/work', label: 'Staff work report', icon: ClipboardCheck, permission: 'jobs.assign', group: 'reports' },
+  { to: '/reports/staff', label: 'Staff activity', icon: UserCheck, permission: 'reports.read', group: 'reports' },
+  { to: '/reports/money-changes', label: 'Manual money changes', icon: Wallet, permission: 'reports.read', group: 'reports' },
+  { to: '/reports/top-users', label: 'Top data users', icon: BarChart3, permission: 'reports.read', group: 'reports' },
+  { to: '/reports/upgrades', label: 'Upgrade suggestions', icon: TrendingUp, permission: 'reports.read', group: 'reports' },
+  { to: '/logs/auth', label: 'RADIUS logins', icon: KeyRound, permission: 'logs.read', group: 'reports' },
+  { to: '/logs/sessions', label: 'Session log', icon: ListChecks, permission: 'logs.read', group: 'reports' },
+  { to: '/audit', label: 'Audit log', icon: ScrollText, permission: 'audit.read', group: 'reports' },
+
+  { to: '/plans', label: 'Plans', icon: Gauge, permission: 'customers.read', group: 'network' },
+  { to: '/routers', label: 'Routers (NAS)', icon: Router, permission: 'network.read', group: 'network' },
+  { to: '/olts', label: 'OLT devices', icon: Server, permission: 'network.read', group: 'network' },
+  { to: '/olts/provisioning', label: 'OLT provisioning', icon: Zap, permission: 'network.read', group: 'network' },
+  { to: '/fiber-map', label: 'Fibre map', icon: Map, permission: 'network.read', group: 'network' },
+  { to: '/network-status', label: 'Network status', icon: RadioTower, permission: 'network.read', group: 'network' },
+  { to: '/ipam', label: 'IP management', icon: Network, permission: 'network.read', group: 'network' },
+  { to: '/ip-pools', label: 'IP pools', icon: Network, permission: 'network.read', group: 'network' },
+  { to: '/devices', label: 'ONT devices (ACS)', icon: Wifi, permission: 'devices.read', group: 'network' },
+  { to: '/inventory', label: 'Inventory', icon: Boxes, permission: 'inventory.read', group: 'network' },
+  { to: '/equipment-recovery', label: 'Equipment recovery', icon: PackageCheck, permission: 'inventory.read', group: 'network' },
+
+  { to: '/branches', label: 'Branches', icon: Building2, permission: 'billing.admin', group: 'admin' },
+  { to: '/resellers', label: 'Resellers', icon: Store, permission: 'billing.admin', group: 'admin' },
+  { to: '/staff', label: 'Staff', icon: Users, permission: 'staff.manage', group: 'admin' },
+  { to: '/roles', label: 'Roles', icon: ShieldCheck, permission: 'staff.manage', group: 'admin' },
+  { to: '/system-health', label: 'System health', icon: HeartPulse, permission: 'settings.manage', group: 'admin' },
+  { to: '/settings', label: 'Settings', icon: Settings, permission: 'settings.manage', group: 'admin' },
+  { to: '/security', label: 'My security', icon: ShieldCheck, group: 'admin' },
+];

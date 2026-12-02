@@ -1,0 +1,9 @@
+# Copies the portal's WireGuard config into /etc/wireguard and applies it without dropping connected routers.
+[Unit]
+Description=Apply the ISP portal's WireGuard config
+After=network-online.target
+
+[Service]
+Type=oneshot
+ExecStart=/usr/bin/install -m 600 -o root -g root /var/lib/isp-portal/wireguard/wg-isp.conf /etc/wireguard/wg-isp.conf
+ExecStart=/bin/bash -c 'if ip link show wg-isp >/dev/null 2>&1; then wg syncconf wg-isp <(wg-quick strip wg-isp); else systemctl start wg-quick@wg-isp; fi'

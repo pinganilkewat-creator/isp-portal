@@ -1,0 +1,24 @@
+[Unit]
+Description=ISP portal API (NestJS)
+After=network-online.target docker.service
+Wants=network-online.target
+Requires=docker.service
+
+[Service]
+Type=simple
+User=isp
+Group=isp
+WorkingDirectory=/opt/isp-portal/apps/api
+Environment=NODE_ENV=production
+# Settings come from /opt/isp-portal/apps/api/.env (read by the app itself).
+ExecStart=/usr/bin/node --max-old-space-size=768 dist/main.js
+Restart=always
+RestartSec=5
+# Hardening
+NoNewPrivileges=true
+PrivateTmp=true
+ProtectSystem=full
+ProtectHome=true
+
+[Install]
+WantedBy=multi-user.target

@@ -1,0 +1,61 @@
+# Production services for a single Raspberry Pi 4 (arm64). See deploy/raspberry-pi/INSTALL.md.
+#
+#   cd /opt/isp-portal/deploy/raspberry-pi
+#   docker compose --env-file .env up -d --build
+#
+# The API, GenieACS and nginx run directly on the Pi (systemd), not in containers.
+services:
+  mariadb:
+    image: mariadb:11.4
+    restart: unless-stopped
+    # UTC is required: FreeRADIUS writes accounting times in the database time zone and the API reads them as UTC.
+    # The buffer pool is sized for a Pi 4 with 8 GB of RAM that also runs the API, GenieACS and MongoDB.
+    command:
+      - --default-time-zone=+00:00
+      - --innodb-buffer-pool-size=1G
+      - --max-connections=200
+      - --character-set-server=utf8mb4
+      - --collation-server=utf8mb4_unicode_ci
+    environment:
+      MARIADB_ROOT_PASSWORD: ${DB_ROOT_PASSWORD:?set DB_ROOT_PASSWORD in .env}
+      MARIADB_DATABASE: isp
+      # FreeRADIUS logs in as "isp" (docker/freeradius/raddb/mods-available/sql), so keep this name.
+      MARIADB_USER: isp
+      MARIADB_PASSWORD: ${DB_PASSWORD:?set DB_PASSWORD in .env}
+    # Only reachable from the Pi itself.
+    ports:
+      - "127.0.0.1:3306:3306"
+    volumes:
+      - mariadb_data:/var/lib/mysql
+    healthcheck:
+      test: ["CMD", "healthcheck.sh", "--connect", "--innodb_initialized"]
+      interval: 10s
+      timeout: 5s
+      retries: 10
+
+  freeradius:
+    build: ../../docker/freeradius
+    restart: unless-stopped
+    command: ["-f", "-l", "stdout"]
+    # Host networking: RADIUS identifies each MikroTik by its real source IP, which Docker's NAT would hide.
+    network_mode: host
+    environment:
+      RADIUS_DB_HOST: 127.0.0.1
+      RADIUS_DB_PASSWORD: ${DB_PASSWORD}
+    depends_on:
+      mariadb:
+        condition: service_healthy
+
+  # MongoDB for GenieACS. 4.4 is the newest MongoDB that runs on the Pi 4's CPU (5.0+ needs ARMv8.2).
+  mongodb:
+    image: mongo:4.4
+    restart: unless-stopped
+    command: ["--bind_ip_all", "--wiredTigerCacheSizeGB", "0.5"]
+    ports:
+      - "127.0.0.1:27017:27017"
+    volumes:
+      - mongo_data:/data/db
+
+volumes:
+  mariadb_data:
+  mongo_data:
