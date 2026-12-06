@@ -1971,3 +1971,21 @@ model CustomerEquipmentEvent {
   @@index([customerId, at])
   @@map("customer_equipment_events")
 }
+
+/// An alert for staff (shown under the bell in the admin), e.g. usernames that clashed during an import.
+model StaffAlert {
+  id           String    @id @default(cuid())
+  /// import_clash | ont_clash | ...
+  kind         String    @db.VarChar(40)
+  title        String    @db.VarChar(200)
+  body         String    @db.Text
+  /// Only staff with this permission see it
+  permission   String    @db.VarChar(40)
+  meta         Json?
+  createdAt    DateTime  @default(now())
+  resolvedAt   DateTime?
+  resolvedById String?   @db.VarChar(30)
+
+  @@index([resolvedAt, createdAt])
+  @@map("staff_alerts")
+}

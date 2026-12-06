@@ -31,6 +31,7 @@ import { NotFoundPage } from './pages/NotFoundPage';
 import { InstallationsPage } from './pages/ops/InstallationsPage';
 import { InventoryPage } from './pages/ops/InventoryPage';
 import { EquipmentRecoveryPage } from './pages/ops/Equipment';
+import { AlertsPage } from './pages/AlertsPage';
 import { ReportsPage } from './pages/ops/ReportsPage';
 import { BranchesPage, RolesPage } from './pages/admin/OrgPages';
 import { DidNotRenewPage, ForecastPage, OutstandingPage, RenewalRequestsPage } from './pages/reports/FollowupPages';
@@ -144,6 +145,7 @@ export function App() {
         ))}
         {userCan(user, 'customers.bulk') && userCan(user, 'customers.write') && <Route path="/customers/import" element={<ImportPage />} />}
         {userCan(user, 'customers.read') && <Route path="/customers/:id" element={<CustomerDetailPage />} />}
+        <Route path="/alerts" element={<AlertsPage />} />
         {userCan(user, 'devices.read') && <Route path="/devices/:id" element={<DeviceDetailPage />} />}
         {userCan(user, 'tickets.read') && <Route path="/tickets/:id" element={<TicketDetailPage />} />}
         {userCan(user, 'settings.manage') && <Route path="/settings/:section" element={<SettingsPage />} />}

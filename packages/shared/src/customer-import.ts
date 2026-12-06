@@ -94,7 +94,8 @@ export function detectColumns(headers: string[]): { map: Partial<Record<ImportFi
   return { map, source: mikrotik ? 'mikrotik' : 'generic', ignored };
 }
 
-export type ExistingUsernameMode = 'skip' | 'update';
+/** skip = leave the customer here alone; update = overwrite it from the file; rename = import with the prefix added */
+export type ExistingUsernameMode = 'skip' | 'update' | 'rename';
 
 export interface ImportOptions {
   /** What to do when a PPPoE username already exists here */
@@ -105,6 +106,10 @@ export interface ImportOptions {
   defaultBranchId?: string | null;
   /** Reseller for rows without one (admins only) */
   defaultResellerId?: string | null;
+  /** Added in front of usernames, e.g. "a_" for customers coming from another portal */
+  prefix?: string | null;
+  /** clash = only usernames that already exist here (existing: 'rename'); all = every username in the file */
+  prefixWhen?: 'clash' | 'all';
 }
 
 export type ImportRowAction = 'create' | 'update' | 'skip' | 'error';
@@ -120,6 +125,10 @@ export interface ImportRowResult {
   action: ImportRowAction;
   errors: string[];
   warnings: string[];
+  /** The customer here who already has this username */
+  existingCustomer?: { name: string; code: string } | null;
+  /** The username in the file, when it is imported under a different (prefixed) name */
+  originalUsername?: string | null;
 }
 
 export interface ImportPreview {
@@ -132,10 +141,14 @@ export interface ImportPreview {
   /** Package names in the file that matched no plan (and aren't mapped yet), with how many rows use each */
   unknownPackages: { name: string; rows: number }[];
   totals: { rows: number; create: number; update: number; skip: number; error: number };
+  /** Rows whose username already exists here */
+  clashes: number;
   rows: ImportRowResult[];
 }
 
 export interface ImportCommitResult {
+  /** Rows whose username already existed here; admins get an alert when this is not 0 */
+  clashes: number;
   created: number;
   updated: number;
   skipped: number;

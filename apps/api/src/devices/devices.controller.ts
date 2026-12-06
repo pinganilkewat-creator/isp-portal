@@ -60,6 +60,11 @@ class WifiDto {
 class LinkDto {
   @IsOptional() @IsString() customerId?: string | null;
 }
+class MoveDto {
+  @IsString() @MaxLength(40) customerId: string;
+  @IsString() @MaxLength(255) connection: string;
+}
+
 class BulkDto {
   @IsString() @MaxLength(200_000) text: string;
 }
@@ -165,6 +170,9 @@ export class DevicesController {
 
   @Post('devices/:id/link') @HttpCode(200) @RequirePermissions('devices.write')
   link(@CurrentUser() u: AuthUser, @Param('id') id: string, @Body() dto: LinkDto, @Req() r: Request) { return this.devices.link(u, id, dto.customerId ?? null, ip(r)); }
+
+  @Post('devices/:id/move-to-portal') @HttpCode(200) @RequirePermissions('devices.write', 'customers.write')
+  moveToPortal(@CurrentUser() u: AuthUser, @Param('id') id: string, @Body() dto: MoveDto, @Req() r: Request) { return this.devices.moveToPortal(u, id, dto.customerId, dto.connection, ip(r)); }
 
   @Post('devices/:id/tasks') @HttpCode(200) @RequirePermissions('devices.write')
   task(@CurrentUser() u: AuthUser, @Param('id') id: string, @Body() dto: TaskDto, @Req() r: Request) { return this.devices.runTask(u, id, toTask(dto), ip(r)); }

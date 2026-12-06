@@ -9,6 +9,7 @@ import { NavLink, Outlet, useLocation } from 'react-router';
 const FULL_BLEED = ['/fiber-map'];
 import { NAV, type NavItem } from '../nav';
 import { userCan } from './ui';
+import { AlertsBell } from '../pages/AlertsPage';
 
 function NavGroup({ title, items, onNavigate, badges = {} }: { title?: string; items: NavItem[]; onNavigate(): void; badges?: Record<string, number> }) {
   if (!items.length) return null;
@@ -100,6 +101,7 @@ export function Layout() {
             <Menu size={18} />
           </button>
           <div className="flex-1" />
+          <AlertsBell />
           <ThemeToggle />
           <div className="hidden text-right sm:block">
             <p className="text-sm font-medium leading-tight">{user?.name}</p>

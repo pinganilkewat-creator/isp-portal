@@ -254,6 +254,13 @@ export interface DeviceListItem {
   profileName: string | null;
   missing: boolean;
   tags: string[];
+  /**
+   * linked = belongs to a customer in this portal; other = not linked (its customer logs in through another
+   * portal's RADIUS); clash = not linked, but a customer here has the same PPPoE username (likely a different person).
+   */
+  portal: 'linked' | 'other' | 'clash';
+  /** For clash: the customer here who has the same username */
+  clashCustomer: { id: string; name: string; code: string } | null;
 }
 
 export interface DeviceTaskDto {
@@ -701,3 +708,15 @@ export function diagnosticPaths(tr181: boolean, kind: DiagnosticKind) {
 }
 
 export const DIAG_HOST_RE = /^(?=.{1,253}$)([A-Za-z0-9]([A-Za-z0-9-]{0,61}[A-Za-z0-9])?)(\.[A-Za-z0-9]([A-Za-z0-9-]{0,61}[A-Za-z0-9])?)*$|^(\d{1,3}\.){3}\d{1,3}$/;
+
+/** An alert for staff, shown under the bell in the admin. */
+export interface StaffAlertDto {
+  id: string;
+  kind: string;
+  title: string;
+  body: string;
+  meta: Record<string, unknown> | null;
+  createdAt: string;
+  resolvedAt: string | null;
+  resolvedBy: string | null;
+}

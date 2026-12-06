@@ -29,6 +29,7 @@ import { useState, type FormEvent } from 'react';
 import { Link, useParams } from 'react-router';
 import { Badge, Checkbox, KeyValue, OnlineDot, useStaff } from '../../components/ui';
 import { ago, useThresholds } from './DevicesPage';
+import { MoveToPortal, PortalStatus } from './MoveToPortal';
 
 const TASK_TONE = { DONE: 'green', QUEUED: 'amber', FAULT: 'red', FAILED: 'red' } as const;
 const TASK_LABEL: Record<string, string> = {
@@ -662,7 +663,24 @@ export function DeviceDetailPage() {
             ]}
           />
         </Card>
-        <Card title="Customer">{writable ? <LinkCustomer d={x} onDone={refresh} /> : x.customerName ?? 'Not linked'}</Card>
+        <Card title="Customer">
+          <div className="space-y-4">
+            <PortalStatus d={x} />
+            {writable && !x.customerId && (
+              <div className="rounded-lg border border-slate-200 p-3 dark:border-slate-800">
+                <MoveToPortal key={x.id} d={x} onDone={refresh} />
+              </div>
+            )}
+            {writable ? (
+              x.customerId ? <LinkCustomer d={x} onDone={refresh} /> : (
+                <details className="text-sm">
+                  <summary className="cursor-pointer text-slate-600 dark:text-slate-400">Only link to a customer (don't change the ONT's login)</summary>
+                  <div className="mt-2"><LinkCustomer d={x} onDone={refresh} /></div>
+                </details>
+              )
+            ) : (x.customerName ?? 'Not linked')}
+          </div>
+        </Card>
         <Card title="Tags">{writable ? <Tags d={x} onDone={refresh} /> : x.tags.join(', ') || 'No tags'}</Card>
         {writable && <Card title="Wi-Fi"><Wifi d={x} onTask={onTask} /></Card>}
         {writable && <Card title="WAN connections"><Wan key={x.wanConnections.map((w) => w.path).join()} d={x} onTask={onTask} /></Card>}

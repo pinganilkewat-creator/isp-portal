@@ -319,6 +319,34 @@ curl -s "http://127.0.0.1:7557/devices/?projection=_id"   # [] until ONTs call i
 TR-069 page, and a periodic inform interval of **300 seconds**. Then match the portal's "online" window to it in
 step 12.
 
+### ACS and CPE logins (match your OLT's TR-069 profile)
+
+ONT profiles on the OLT usually carry two logins: `acs-username`/`acs-password` (the ONT logging in to GenieACS)
+and `cpe-username`/`cpe-password` (GenieACS waking the ONT up). Put the same values into GenieACS **on the server**.
+The script asks for them with hidden typing and stores them only in GenieACS's settings, never in a file or git:
+
+```bash
+cd /opt/isp-portal && bash deploy/genieacs/set-acs-logins.sh
+```
+
+- **ACS login:** after this, GenieACS refuses ONTs that send a different one. If ONTs from other portals use other
+  logins, add each one when it asks "Add another ACS login". To accept every ONT again:
+  `bash deploy/genieacs/set-acs-logins.sh --off`.
+- **CPE login:** with it, **Summon**, Wi-Fi, WAN and reboot from the portal apply in seconds. Without it they wait
+  for the ONT's next periodic contact.
+- `bash deploy/genieacs/set-acs-logins.sh --show` says what is set, without showing passwords.
+- Use logins without `"` or `\` (GenieACS settings can't hold them).
+
+**Routed management VLAN:** when ONTs get their TR-069 address by DHCP on a management VLAN (for example VLAN 881,
+`172.16.0.0/22`, gateway `172.16.0.1`) and the ACS URL is another address, the server doesn't need to be on that
+VLAN. It needs:
+
+1. The ACS URL's address on the server (or a route/NAT on your router to it), so ONTs reach port 7547.
+2. A route back from the server to the ONTs' network through that gateway, so connection requests reach each ONT's
+   port 7547. For example, on the server: `sudo ip route add 172.16.0.0/22 via <router address on the server's LAN>`
+   (make it permanent in netplan).
+3. The firewall open for the ONTs only: `sudo ufw allow from 172.16.0.0/22 to any port 7547,7567 proto tcp`.
+
 **If GenieACS already runs on another server:** you don't need this step. Use that server's **NBI address**
 (port **7557**) in step 12. Port 7547 is the ONTs' CWMP port, and the username and password ONTs use there are not
 what the portal needs.

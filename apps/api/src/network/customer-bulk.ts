@@ -6,7 +6,7 @@ import { BadRequestException, Body, Controller, Get, HttpCode, Injectable, Post,
 import { FileInterceptor } from '@nestjs/platform-express';
 import type { Plan } from '@prisma/client';
 import { Type } from 'class-transformer';
-import { ArrayMaxSize, ArrayMinSize, IsArray, IsIn, IsInt, IsOptional, IsString, Max, MaxLength, Min } from 'class-validator';
+import { ArrayMaxSize, ArrayMinSize, IsArray, IsIn, IsInt, IsOptional, IsString, Max, MaxLength, Min, Matches } from 'class-validator';
 import type { Request, Response } from 'express';
 import { isIP } from 'node:net';
 import {
@@ -27,6 +27,7 @@ import {
   type ImportRowResult,
 } from '@isp/shared';
 import { AuditService } from '../audit/audit.service';
+import { StaffAlertsService } from '../alerts/staff-alerts';
 import { CurrentUser, RequirePermissions } from '../auth/decorators';
 import type { AuthUser } from '../auth/types';
 import { isReseller } from '../billing/scope';
@@ -48,7 +49,9 @@ type UploadedFileLike = { originalname: string; buffer: Buffer; size: number };
 
 /** Import options arrive as multipart form fields (strings). */
 export class ImportOptionsDto {
-  @IsIn(['skip', 'update']) existing: 'skip' | 'update' = 'skip';
+  @IsIn(['skip', 'update', 'rename']) existing: 'skip' | 'update' | 'rename' = 'skip';
+  @IsOptional() @IsString() @Matches(/^[A-Za-z0-9._-]{0,12}$/, { message: 'Prefix: up to 12 letters, numbers, dots, dashes or underscores' }) prefix?: string;
+  @IsOptional() @IsIn(['clash', 'all']) prefixWhen?: 'clash' | 'all';
   /** JSON object: package name (lower case) → plan id */
   @IsOptional() @IsString() packageMap?: string;
   @IsOptional() @IsString() defaultBranchId?: string;
@@ -139,6 +142,7 @@ export class CustomerBulkService {
     private readonly customers: CustomersService,
     private readonly pools: IpPoolsService,
     private readonly audit: AuditService,
+    private readonly alerts: StaffAlertsService,
   ) {}
 
   parseFile(name: string, buf: Buffer): ParsedFile {
@@ -204,9 +208,13 @@ export class CustomerBulkService {
     if (opts.defaultResellerId && !isReseller(actor) && !defaultReseller) throw new BadRequestException('Choose an active reseller');
 
     const get = (cells: string[], f: ImportField) => (map[f] === undefined ? '' : (cells[map[f]!] ?? '').trim());
+    const prefix = (opts.prefix ?? '').trim();
+    if (opts.existing === 'rename' && !prefix) throw new BadRequestException('Enter a prefix to add to usernames that already exist, e.g. a_');
+    const prefixAll = Boolean(prefix) && opts.prefixWhen === 'all';
     const usernames = file.rows.map((r) => get(r.cells, 'pppoeUsername')).filter(Boolean);
+    const lookup = [...usernames, ...(prefix ? usernames.map((u) => prefix + u) : [])];
     const existing = new Map(
-      (await this.prisma.customer.findMany({ where: { pppoeUsername: { in: usernames } }, select: { id: true, pppoeUsername: true, branchId: true, resellerId: true, staticIp: true } })).map((c) => [lower(c.pppoeUsername), c]),
+      (await this.prisma.customer.findMany({ where: { pppoeUsername: { in: lookup } }, select: { id: true, pppoeUsername: true, branchId: true, resellerId: true, staticIp: true, fullName: true, code: true } })).map((c) => [lower(c.pppoeUsername), c]),
     );
     const ips = file.rows.map((r) => get(r.cells, 'staticIp')).filter((x) => isIP(x) === 4);
     const ipOwners = new Map((await this.prisma.customer.findMany({ where: { staticIp: { in: ips } }, select: { staticIp: true, pppoeUsername: true } })).map((c) => [c.staticIp!, lower(c.pppoeUsername)]));
@@ -221,23 +229,44 @@ export class CustomerBulkService {
       const v = (f: ImportField) => get(row.cells, f);
       const errors: string[] = [];
       const warnings: string[] = [];
-      const username = v('pppoeUsername');
+      const fileUsername = v('pppoeUsername');
+      let username = prefixAll && fileUsername ? prefix + fileUsername : fileUsername;
       let fullName = v('fullName');
       const packageName = v('package');
-      const result: ImportRowResult = { line: row.line, pppoeUsername: username, fullName, packageName, planName: null, expiresAt: null, action: 'create', errors, warnings };
+      const result: ImportRowResult = { line: row.line, pppoeUsername: username, fullName, packageName, planName: null, expiresAt: null, action: 'create', errors, warnings, existingCustomer: null, originalUsername: prefixAll && fileUsername ? fileUsername : null };
+
+      let ex = username ? existing.get(lower(username)) : undefined;
+      if (ex) {
+        result.existingCustomer = { name: ex.fullName, code: ex.code };
+        const who = `${ex.fullName} (${ex.code})`;
+        if (opts.existing === 'rename' && !prefixAll) {
+          const renamed = prefix + username;
+          const taken = existing.get(lower(renamed));
+          if (taken) errors.push(`Same username already exists here: ${who}, and ${renamed} is taken too (${taken.fullName}, ${taken.code})`);
+          else {
+            warnings.push(`Same username already exists here: ${who}. Imported as ${renamed}`);
+            result.originalUsername = username;
+            username = renamed;
+            result.pppoeUsername = renamed;
+            ex = undefined;
+          }
+        } else if (opts.existing === 'skip') {
+          result.action = 'skip';
+          warnings.push(`Same username already exists here: ${who}. Skipped`);
+        } else if (opts.existing === 'rename') {
+          errors.push(`Same username already exists here even with the prefix: ${who}`);
+        } else if ((actor.branchId && ex.branchId !== actor.branchId) || (isReseller(actor) && ex.resellerId !== actor.resellerId)) errors.push('This username belongs to a customer you can’t change');
+        else {
+          result.action = 'update';
+          warnings.push(`Same username already exists here: ${who}. It will be overwritten from this file; check it is the same person`);
+        }
+      }
 
       if (!username) errors.push('PPPoE username is empty');
       else if (!USERNAME.test(username)) errors.push(`Username "${username}" has characters that aren't allowed (letters, numbers, . _ - @; 3–64 long)`);
       const key = lower(username);
       if (username && seen.has(key)) errors.push(`Same username as line ${seen.get(key)}`);
       else if (username) seen.set(key, row.line);
-
-      const ex = existing.get(key);
-      if (ex) {
-        if (opts.existing === 'skip') result.action = 'skip';
-        else if ((actor.branchId && ex.branchId !== actor.branchId) || (isReseller(actor) && ex.resellerId !== actor.resellerId)) errors.push('This username belongs to a customer you can’t change');
-        else result.action = 'update';
-      }
 
       if (!fullName && result.action === 'create') {
         if (username) {
@@ -414,6 +443,7 @@ export class CustomerBulkService {
 
     const totals = { rows: out.length, create: 0, update: 0, skip: 0, error: 0 };
     for (const p of out) totals[p.result.action]++;
+    const clashes = out.filter((p) => p.result.existingCustomer).length;
     const columns: ImportPreview['columns'] = {};
     for (const f of IMPORT_FIELDS) if (map[f] !== undefined) columns[f] = file.headers[map[f]!];
     return {
@@ -425,6 +455,7 @@ export class CustomerBulkService {
         missingRequired,
         unknownPackages: [...unknown.values()].sort((a, b) => b.rows - a.rows),
         totals,
+        clashes,
         rows: out.map((p) => p.result),
       },
       plans: out,
@@ -434,7 +465,7 @@ export class CustomerBulkService {
   async commit(actor: AuthUser, fileName: string, buf: Buffer, opts: ImportOptions, ip: string | null): Promise<ImportCommitResult> {
     const { preview, plans } = await this.analyse(actor, fileName, buf, opts);
     if (preview.missingRequired.length) throw new BadRequestException(`The file has no ${preview.missingRequired.map((f) => IMPORT_COLUMNS[f].header).join(', ')} column`);
-    const res: ImportCommitResult = { created: 0, updated: 0, skipped: 0, failed: 0, rows: [] };
+    const res: ImportCommitResult = { clashes: preview.clashes, created: 0, updated: 0, skipped: 0, failed: 0, rows: [] };
     for (const p of plans) {
       const r = p.result;
       try {
@@ -456,6 +487,7 @@ export class CustomerBulkService {
       if (r.action !== 'create' && r.action !== 'update') res.rows.push(r);
       else if (r.warnings.length) res.rows.push(r);
     }
+    if (preview.clashes) await this.clashAlert(actor, fileName, plans.map((p) => p.result).filter((r) => r.existingCustomer));
     await this.audit.log({
       actor,
       action: 'customer.import',
@@ -464,6 +496,22 @@ export class CustomerBulkService {
       ip,
     });
     return res;
+  }
+
+  /** Tells admins (bell + Telegram) which usernames in an import already belonged to someone here. */
+  private async clashAlert(actor: AuthUser, fileName: string, rows: ImportRowResult[]) {
+    const what = (r: ImportRowResult) =>
+      r.action === 'skip' ? 'skipped' : r.action === 'update' ? 'OVERWRITTEN from the file' : r.action === 'create' ? `imported as ${r.pppoeUsername}` : `not imported (${r.errors[0] ?? 'error'})`;
+    const lines = rows.map((r) => `Line ${r.line}: ${r.originalUsername ?? r.pppoeUsername} (${r.fullName || 'no name'}) - already ${r.existingCustomer!.name} (${r.existingCustomer!.code}) here; ${what(r)}`);
+    const title = `Import "${fileName.slice(0, 80)}": ${rows.length} username${rows.length === 1 ? '' : 's'} already existed`;
+    await this.alerts.raise({
+      kind: 'import_clash',
+      title,
+      body: `Imported by ${actor.label}.\n${lines.join('\n')}`,
+      permission: 'customers.write',
+      meta: { file: fileName.slice(0, 120), by: actor.label, rows: rows.map((r) => ({ line: r.line, username: r.originalUsername ?? r.pppoeUsername, importedAs: r.action === 'create' ? r.pppoeUsername : null, action: r.action, existing: r.existingCustomer })) },
+      telegram: `⚠️ ${title}\nBy ${actor.label}\n${lines.slice(0, 25).join('\n')}${lines.length > 25 ? `\n…and ${lines.length - 25} more (see Alerts in the admin)` : ''}`,
+    });
   }
 
   // ───────────── Export ─────────────
@@ -640,7 +688,7 @@ function importOptions(dto: ImportOptionsDto): ImportOptions {
       throw new BadRequestException('packageMap must be JSON');
     }
   }
-  return { existing: dto.existing, packageMap, defaultBranchId: dto.defaultBranchId || null, defaultResellerId: dto.defaultResellerId || null };
+  return { existing: dto.existing, packageMap, defaultBranchId: dto.defaultBranchId || null, defaultResellerId: dto.defaultResellerId || null, prefix: dto.prefix || null, prefixWhen: dto.prefixWhen ?? 'clash' };
 }
 
 function needFile(file: UploadedFileLike | undefined): UploadedFileLike {

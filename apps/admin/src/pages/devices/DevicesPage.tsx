@@ -241,7 +241,7 @@ function OntsTab() {
             <option value="">Any status</option>
             <option value="offline">Offline (any)</option>
             {INFORM_BUCKETS.map((b) => <option key={b.key} value={b.key}>{b.label}</option>)}
-            <option value="unlinked">Not linked to a customer</option>
+            <option value="unlinked">Other portal (not linked)</option>
             <option value="missing">Gone from GenieACS</option>
           </Select>
           <Select aria-label="Signal health" value={f.signal} onChange={(e) => setFilter('signal', e.target.value)} className="w-48">
@@ -290,7 +290,15 @@ function OntsTab() {
                     </p>
                   </Td>
                   <Td>
-                    {d.customerId ? <Link to={`/customers/${d.customerId}`} className="hover:underline">{d.customerName}</Link> : <span className="text-slate-400">Not linked</span>}
+                    {d.customerId ? (
+                      <Link to={`/customers/${d.customerId}`} className="hover:underline">{d.customerName}</Link>
+                    ) : d.portal === 'clash' ? (
+                      <span title={`A customer here, ${d.clashCustomer?.name} (${d.clashCustomer?.code}), has the same username. This ONT logs in elsewhere, so it is probably a different person.`}>
+                        <Badge tone="amber">Same username here</Badge>
+                      </span>
+                    ) : (
+                      <Badge>Other portal</Badge>
+                    )}
                     <p className="font-mono text-xs text-slate-500">{d.pppoeUsername ?? ''}</p>
                   </Td>
                   <Td className="whitespace-nowrap">

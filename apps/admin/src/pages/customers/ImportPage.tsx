@@ -1,11 +1,11 @@
 import { IMPORT_COLUMNS, IMPORT_FIELDS, type BranchDto, type ImportCommitResult, type ImportPreview, type ImportRowResult, type PlanDto, type ResellerDto } from '@isp/shared';
-import { Alert, Button, Card, errorMessage, Field, Select } from '@isp/ui';
+import { Alert, Button, Card, errorMessage, Field, Input, Select } from '@isp/ui';
 import { useMutation, useQuery, useQueryClient } from '@tanstack/react-query';
 import { ArrowLeft, CheckCircle2, FileSpreadsheet, Upload } from 'lucide-react';
 import { useRef, useState } from 'react';
 import { Link } from 'react-router';
 import { PageHeader } from '../../components/PageHeader';
-import { Badge, StatTile, useStaff } from '../../components/ui';
+import { Badge, Checkbox, StatTile, useStaff } from '../../components/ui';
 
 const ACTION_TONE = { create: 'green', update: 'indigo', skip: 'slate', error: 'red' } as const;
 const ACTION_LABEL = { create: 'Will add', update: 'Will update', skip: 'Skipped (exists)', error: 'Problem' } as const;
@@ -22,7 +22,10 @@ function RowsTable({ rows }: { rows: ImportRowResult[] }) {
           {rows.slice(0, 1000).map((r) => (
             <tr key={r.line} className={r.action === 'error' ? 'bg-red-50/60 dark:bg-red-950/20' : ''}>
               <td className="px-3 py-2 font-mono text-xs">{r.line}</td>
-              <td className="px-3 py-2 font-mono text-xs">{r.pppoeUsername || '—'}</td>
+              <td className="px-3 py-2 font-mono text-xs">
+                {r.originalUsername ? <><span className="text-slate-400 line-through">{r.originalUsername}</span> {r.pppoeUsername}</> : r.pppoeUsername || '—'}
+                {r.existingCustomer && <p className="mt-1 font-sans"><Badge tone="amber">Same username here</Badge></p>}
+              </td>
               <td className="px-3 py-2">{r.fullName || '—'}</td>
               <td className="px-3 py-2 text-xs">{r.planName ?? <span className="text-slate-500">{r.packageName || '—'}</span>}</td>
               <td className="whitespace-nowrap px-3 py-2 font-mono text-xs">{r.expiresAt ?? 'package length'}</td>
@@ -45,7 +48,9 @@ export function ImportPage() {
   const qc = useQueryClient();
   const input = useRef<HTMLInputElement>(null);
   const [file, setFile] = useState<File | null>(null);
-  const [existing, setExisting] = useState<'skip' | 'update'>('skip');
+  const [existing, setExisting] = useState<'skip' | 'update' | 'rename'>('skip');
+  const [prefix, setPrefix] = useState('');
+  const [prefixAll, setPrefixAll] = useState(false);
   const [packageMap, setPackageMap] = useState<Record<string, string>>({});
   const [defaults, setDefaults] = useState({ branchId: '', resellerId: '' });
   const [show, setShow] = useState<'all' | 'error' | 'warn'>('all');
@@ -60,6 +65,8 @@ export function ImportPage() {
     const fd = new FormData();
     fd.append('file', file!);
     fd.append('existing', existing);
+    if (prefix.trim()) fd.append('prefix', prefix.trim());
+    fd.append('prefixWhen', prefixAll ? 'all' : 'clash');
     fd.append('packageMap', JSON.stringify(packageMap));
     if (defaults.branchId) fd.append('defaultBranchId', defaults.branchId);
     if (defaults.resellerId) fd.append('defaultResellerId', defaults.resellerId);
@@ -100,9 +107,23 @@ export function ImportPage() {
 
           <Card title="2. Options">
             <div className="grid gap-4 sm:grid-cols-3">
-              <Field label="Username already here" htmlFor="im-ex" hint={existing === 'update' ? 'Overwrites name, phone, package, end date and password from the file' : 'Those rows are left alone'}>
-                <Select id="im-ex" value={existing} onChange={(e) => setExisting(e.target.value as 'skip' | 'update')}><option value="skip">Skip it</option><option value="update">Update it from the file</option></Select>
+              <Field
+                label="Username already here"
+                htmlFor="im-ex"
+                hint={existing === 'update' ? 'Overwrites name, phone, package, end date and password from the file. Only when it is the same person.' : existing === 'rename' ? 'Imports them as a new customer with the prefix added, e.g. a_ram123' : 'Those rows are left alone'}
+              >
+                <Select id="im-ex" value={existing} onChange={(e) => setExisting(e.target.value as 'skip' | 'update' | 'rename')}>
+                  <option value="skip">Skip it</option>
+                  <option value="rename">Import with a prefix (different person)</option>
+                  <option value="update">Update it from the file (same person)</option>
+                </Select>
               </Field>
+              <Field label="Username prefix" htmlFor="im-px" hint={prefixAll ? 'Added to every username in the file' : existing === 'rename' ? 'Added only where the username already exists here' : 'Optional, e.g. a_ for customers from another portal'}>
+                <Input id="im-px" value={prefix} maxLength={12} onChange={(e) => setPrefix(e.target.value.trim())} placeholder="a_" />
+              </Field>
+              <div className="flex items-end pb-2">
+                <Checkbox id="im-pxall" label="Add the prefix to every username" checked={prefixAll} onChange={setPrefixAll} />
+              </div>
               {!user?.branchId && (
                 <Field label="Branch for rows without one" htmlFor="im-br"><Select id="im-br" value={defaults.branchId} onChange={(e) => setDefaults({ ...defaults, branchId: e.target.value })}><option value="">None</option>{branches.data?.filter((b) => b.isActive).map((b) => <option key={b.id} value={b.id}>{b.name}</option>)}</Select></Field>
               )}
@@ -122,6 +143,14 @@ export function ImportPage() {
                 <StatTile label="Will update / skip" value={`${p.totals.update} / ${p.totals.skip}`} />
                 <StatTile label="Problems" value={p.totals.error} tone={p.totals.error ? 'bad' : undefined} hint={p.totals.error ? 'These rows are not imported' : 'None'} />
               </div>
+              {p.clashes > 0 && (
+                <div className="mb-4">
+                  <Alert>
+                    {p.clashes} username{p.clashes === 1 ? '' : 's'} in this file already belong{p.clashes === 1 ? 's' : ''} to a customer here (marked "Same username here" below).
+                    {existing === 'update' ? ' They will be OVERWRITTEN from the file. Only do this if they are the same people.' : existing === 'rename' ? ' They will be added as new customers with the prefix.' : ' They will be skipped.'} Admins get an alert listing them when you import.
+                  </Alert>
+                </div>
+              )}
               {p.missingRequired.length > 0 && <div className="mb-4"><Alert>The file has no {p.missingRequired.map((f) => `"${IMPORT_COLUMNS[f].header}"`).join(', ')} column. Rename the heading in your file (see the template) and choose it again.</Alert></div>}
               <div className="mb-4 text-sm">
                 <p className="mb-1 font-medium">Columns read</p>
@@ -170,6 +199,7 @@ export function ImportPage() {
           {result && (
             <Card title="Done">
               <div className="mb-4 flex items-center gap-2 text-green-700 dark:text-green-400"><CheckCircle2 size={18} aria-hidden /> <span className="font-medium">{result.created} added, {result.updated} updated, {result.skipped} skipped, {result.failed} not imported.</span></div>
+              {result.clashes > 0 && <div className="mb-4"><Alert tone="info">{result.clashes} username{result.clashes === 1 ? '' : 's'} already existed here. Admins have been alerted (bell at the top, and Telegram if set up).</Alert></div>}
               {result.rows.length > 0 && <RowsTable rows={result.rows} />}
               <div className="mt-4 flex gap-2">
                 <Link to="/customers"><Button>Go to customers</Button></Link>

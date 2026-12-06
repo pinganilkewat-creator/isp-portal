@@ -200,10 +200,14 @@ export class DevicesService {
       }
     }
 
-    // Link to the customer whose PPPoE username the ONT reports; failing that, the customer the OLT has this serial registered to.
+    // Link to the customer whose PPPoE login this RADIUS is serving to this very ONT; failing that, the customer
+    // the OLT has this serial registered to. A matching username alone is not enough: ONTs of customers who still
+    // log in through another ISP portal can report the same username as a different customer here.
     let linked = false;
     if (!device.customerId) {
-      let c = data.pppoeUsername ? await this.prisma.customer.findUnique({ where: { pppoeUsername: data.pppoeUsername }, include: { device: true } }) : null;
+      let c = data.pppoeUsername && (await this.servedByThisRadius(data.pppoeUsername, data.wanIp))
+        ? await this.prisma.customer.findUnique({ where: { pppoeUsername: data.pppoeUsername }, include: { device: true } })
+        : null;
       let how = 'pppoe';
       if (!c) {
         const sn = normalizeOntSerial(data.serialNumber);
@@ -221,6 +225,21 @@ export class DevicesService {
       this.logger.warn(`ONT ${device.serialNumber} now reports PPPoE user ${data.pppoeUsername} (was ${before.pppoeUsername}); check its customer link`);
     }
     return { device, linked, reading, rxBefore: before?.rxPowerDbm ?? null, isNew: !before };
+  }
+
+  /** Customers here whose username matches an unlinked ONT's reported PPPoE username. */
+  private async clashMap(rows: { customerId: string | null; pppoeUsername: string | null }[]) {
+    const names = [...new Set(rows.filter((r) => !r.customerId && r.pppoeUsername).map((r) => r.pppoeUsername!))];
+    if (!names.length) return new Map<string, { id: string; fullName: string; code: string }>();
+    const cs = await this.prisma.customer.findMany({ where: { pppoeUsername: { in: names } }, select: { id: true, fullName: true, code: true, pppoeUsername: true } });
+    return new Map(cs.map((c) => [c.pppoeUsername.toLowerCase(), c]));
+  }
+
+  /** True when this RADIUS has an open session for the username at the ONT's WAN address (proof the ONT logs in here). */
+  async servedByThisRadius(username: string, wanIp: string | null): Promise<boolean> {
+    if (!wanIp) return false;
+    const s = await this.prisma.radAcct.findFirst({ where: { username, acctstoptime: null, framedipaddress: wanIp }, select: { radacctid: true } });
+    return Boolean(s);
   }
 
   /** Pulls every device from GenieACS. Devices GenieACS no longer has are marked missing. */
@@ -266,8 +285,11 @@ export class DevicesService {
     return new Date(Date.now() - (await this.getSettings()).offlineAfterHours * 3_600_000);
   }
 
-  private toListItem(d: DeviceRow, cutoff: Date): DeviceListItem {
+  private toListItem(d: DeviceRow, cutoff: Date, clashes: Map<string, { id: string; fullName: string; code: string }> = new Map()): DeviceListItem {
+    const clash = !d.customerId && d.pppoeUsername ? clashes.get(d.pppoeUsername.toLowerCase()) : undefined;
     return {
+      portal: d.customerId ? 'linked' : clash ? 'clash' : 'other',
+      clashCustomer: clash ? { id: clash.id, name: clash.fullName, code: clash.code } : null,
       id: d.id,
       serialNumber: d.serialNumber,
       manufacturer: d.manufacturer,
@@ -343,7 +365,8 @@ export class DevicesService {
       this.prisma.device.findMany({ where, include: this.include, orderBy, skip: (q.page - 1) * q.pageSize, take: q.pageSize }),
       this.prisma.device.count({ where }),
     ]);
-    return { items: rows.map((d) => this.toListItem(d, cutoff)), total, page: q.page, pageSize: q.pageSize };
+    const clashes = await this.clashMap(rows);
+    return { items: rows.map((d) => this.toListItem(d, cutoff, clashes)), total, page: q.page, pageSize: q.pageSize };
   }
 
   private async find(id: string) {
@@ -370,8 +393,9 @@ export class DevicesService {
         this.logger.warn(`Live device data unavailable: ${(e as Error).message}`);
       }
     }
+    const clashes = await this.clashMap([d]);
     return {
-      ...this.toListItem(d, cutoff),
+      ...this.toListItem(d, cutoff, clashes),
       acsId: d.acsId,
       oui: d.oui,
       hardwareVersion: d.hardwareVersion,
@@ -490,6 +514,26 @@ export class DevicesService {
     await this.prisma.device.update({ where: { id }, data: { customerId } });
     await this.audit.log({ actor, action: customerId ? 'device.link' : 'device.unlink', entityType: 'device', entityId: id, meta: { serial: d.serialNumber, customerId, previous: d.customerId }, ip });
     return this.detail(id);
+  }
+
+  /**
+   * Brings an ONT whose customer used another portal onto this one: links it to the customer here and writes
+   * that customer's PPPoE username and password into the chosen WAN connection, so it logs in through this RADIUS.
+   * The link stays even if the ONT refuses the change, so staff can retry from the WAN card.
+   */
+  async moveToPortal(actor: AuthUser, id: string, customerId: string, connection: string, ip: string | null): Promise<{ task: DeviceTaskDto; device: DeviceDetail }> {
+    const d = await this.find(id);
+    if (d.customerId && d.customerId !== customerId) throw new ConflictException('This ONT is already linked to another customer here; unlink it first');
+    const conn = (await this.wanConnections(d)).find((c) => c.path === connection);
+    if (!conn) throw new BadRequestException('That WAN connection is not on this ONT (sync it and try again)');
+    if (conn.kind !== 'ppp') throw new BadRequestException('Choose the PPPoE (internet) connection');
+    const c = await this.prisma.customer.findUnique({ where: { id: customerId }, select: { pppoeUsername: true, code: true } });
+    if (!c) throw new NotFoundException('Customer not found');
+    if (!(await this.prisma.radCheck.findFirst({ where: { username: c.pppoeUsername, attribute: 'Cleartext-Password' } }))) throw new BadRequestException("The customer's PPPoE account has no password set");
+    if (d.customerId !== customerId) await this.link(actor, id, customerId, ip);
+    const task = await this.runTask(actor, id, { type: 'wan', connection, useCustomerLogin: true }, ip);
+    await this.audit.log({ actor, action: 'device.move_to_portal', entityType: 'device', entityId: id, meta: { serial: d.serialNumber, customer: c.code, oldUsername: conn.username, newUsername: c.pppoeUsername, status: task.status }, ip });
+    return { task, device: await this.detail(id) };
   }
 
   /** "serial,customer" per line; customer is an account code (C000123) or a PPPoE username. */

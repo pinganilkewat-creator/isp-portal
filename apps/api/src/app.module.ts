@@ -30,6 +30,7 @@ import { HealthController } from './health/health.controller';
 import { NetworkModule } from './network/network.module';
 import { PrismaModule } from './prisma/prisma.module';
 import { SettingsModule } from './settings/settings.module';
+import { StaffAlertsModule } from './alerts/staff-alerts';
 import { StaffModule } from './staff/staff.module';
 
 @Module({
@@ -41,6 +42,7 @@ import { StaffModule } from './staff/staff.module';
     AuthModule,
     StaffModule,
     SettingsModule,
+    StaffAlertsModule,
     NetworkModule,
     BillingModule,
     BranchesModule,
