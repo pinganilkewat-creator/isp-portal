@@ -19,6 +19,15 @@ export function profilePaths(p: DeviceProfile): string[] {
     p.dataModel === 'TR098' ? 'InternetGatewayDevice.DeviceInfo.SoftwareVersion' : 'Device.DeviceInfo.SoftwareVersion',
     // TR-181 stacks PPP on a VLAN termination; LowerLayers says which one, so the VLAN can be found.
     p.dataModel === 'TR181' && p.wanVlanPath ? 'Device.PPP.Interface.*.LowerLayers' : null,
+    // Every WAN connection in full (name, enable, type, service list, NAT, DNS…), including the TR-069 one: the
+    // WAN card shows them, and the TR-069 lock recognises the management connection by its name and services.
+    ...(p.dataModel === 'TR181'
+      ? ['Device.PPP.Interface.*.*']
+      : ['InternetGatewayDevice.WANDevice.*.WANConnectionDevice.*.WANPPPConnection.*.*', 'InternetGatewayDevice.WANDevice.*.WANConnectionDevice.*.WANIPConnection.*.*']),
+    // Wi-Fi state the Wi-Fi card shows next to the name: on/off, channel, security, broadcast, clients.
+    ...(p.dataModel === 'TR181'
+      ? ['Device.WiFi.SSID.*.Enable', 'Device.WiFi.SSID.*.LowerLayers', 'Device.WiFi.Radio.*.Channel', 'Device.WiFi.Radio.*.AutoChannelEnable', 'Device.WiFi.AccessPoint.*.SSIDReference', 'Device.WiFi.AccessPoint.*.Security.ModeEnabled', 'Device.WiFi.AccessPoint.*.SSIDAdvertisementEnabled', 'Device.WiFi.AccessPoint.*.AssociatedDeviceNumberOfEntries']
+      : ['Enable', 'Channel', 'AutoChannelEnable', 'BeaconType', 'SSIDAdvertisementEnabled', 'TotalAssociations'].map((k) => `InternetGatewayDevice.LANDevice.1.WLANConfiguration.*.${k}`)),
   ].filter((x): x is string => Boolean(x));
 }
 

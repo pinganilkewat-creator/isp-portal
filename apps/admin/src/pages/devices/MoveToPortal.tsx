@@ -14,7 +14,10 @@ const randomPassword = () => Array.from(crypto.getRandomValues(new Uint32Array(1
  */
 export function MoveToPortal({ d, onDone }: { d: DeviceDetail; onDone(): void }) {
   const { api, can } = useStaff();
-  const pppConns = d.wanConnections.filter((w) => w.kind === 'ppp' && w.canSetLogin && (!w.management || w.managementSharesInternet));
+  // Only routed PPPoE connections dial themselves; a bridged one is dialled by the customer's own router.
+  const pppConns = d.wanConnections
+    .filter((w) => w.kind === 'ppp' && w.canSetLogin && w.connectionType !== 'PPPoE_Bridged' && w.connectionType !== 'IP_Bridged' && (!w.management || w.managementSharesInternet))
+    .sort((a, b) => Number(Boolean(b.username)) - Number(Boolean(a.username)));
   const [connection, setConnection] = useState(pppConns[0]?.path ?? '');
   const [mode, setMode] = useState<'new' | 'existing'>('new');
   const clash = d.portal === 'clash';
@@ -74,7 +77,7 @@ export function MoveToPortal({ d, onDone }: { d: DeviceDetail; onDone(): void })
   }
 
   const errors: string[] = [];
-  if (!connection) errors.push('This ONT reports no PPPoE connection the portal can change');
+  if (!connection) errors.push(d.wanConnections.some((w) => w.connectionType === 'PPPoE_Bridged') ? "This ONT's internet WAN is bridged: the customer's own router dials PPPoE, so change the login there" : 'This ONT reports no PPPoE connection the portal can change');
   if (mode === 'new') {
     if (f.fullName.trim().length < 2) errors.push('Enter the customer name');
     if (!f.planId) errors.push('Choose a plan');
@@ -100,7 +103,7 @@ export function MoveToPortal({ d, onDone }: { d: DeviceDetail; onDone(): void })
       {pppConns.length > 1 && (
         <Field label="Internet (PPPoE) connection on the ONT" htmlFor="mv-conn">
           <Select id="mv-conn" value={connection} onChange={(e) => setConnection(e.target.value)}>
-            {pppConns.map((w) => <option key={w.path} value={w.path}>{w.username ?? '(no username)'} · {w.path.replace(/^.*WANConnectionDevice\./, 'WAN ')}</option>)}
+            {pppConns.map((w) => <option key={w.path} value={w.path}>{w.name ?? w.path.replace(/^.*WANConnectionDevice\./, 'WAN ')} · {w.username ?? '(no username)'}{w.vlan !== null ? ` · VLAN ${w.vlan}` : ''}</option>)}
           </Select>
         </Field>
       )}

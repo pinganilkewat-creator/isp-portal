@@ -41,6 +41,12 @@ services:
     network_mode: host
     environment:
       RADIUS_DB_HOST: 127.0.0.1
+      # Optional fallback for usernames the portal doesn't have (set with deploy/radius/set-fallback.sh)
+      RADIUS_FALLBACK_HOST: ${RADIUS_FALLBACK_HOST:-}
+      RADIUS_FALLBACK_SECRET: ${RADIUS_FALLBACK_SECRET:-}
+      RADIUS_FALLBACK_AUTH_PORT: ${RADIUS_FALLBACK_AUTH_PORT:-1812}
+      RADIUS_FALLBACK_ACCT_PORT: ${RADIUS_FALLBACK_ACCT_PORT:-1813}
+      RADIUS_FALLBACK_NAS_IP: ${RADIUS_FALLBACK_NAS_IP:-}
       RADIUS_DB_PASSWORD: ${DB_PASSWORD}
     depends_on:
       mariadb:

@@ -454,6 +454,43 @@ radtest <username> <password> 127.0.0.1 0 testing123
 7. Use the router's **Check** button. It must show the API working. The router also appears in **Network status**
    on its own.
 
+### Moving customers from another RADIUS (fallback)
+
+A MikroTik sends every PPPoE login to the first RADIUS that answers; a reject is final. So you can't point a live
+router at the portal until the portal can answer for **all** its customers. The fallback solves this: the portal's
+FreeRADIUS answers the customers it has, and passes every other login, and that login's accounting, to your
+previous RADIUS. Point the router at the portal once, then move customers over one at a time: each customer you add
+to the portal is answered here from then on.
+
+- Logins for customers in the portal never go to the old RADIUS, even with a wrong password.
+- Sessions of customers still on the old RADIUS are recorded there, not in the portal.
+- Usernames with `@` must have a dot after it (`ram@isp.com`); FreeRADIUS rejects `ram@isp`.
+
+1. **Make the old RADIUS reachable from the server.** If it is reached through your router (for example a VPN to
+   your billing provider), route its address from the server through the router, and have the router masquerade
+   the server's RADIUS packets so the old system sees the router's address. Example on the router, with the server
+   at `10.99.0.2` and the old RADIUS at `10.214.0.1` behind `ISPBillingVPN`:
+
+```
+/ip firewall nat add chain=srcnat src-address=10.99.0.2 dst-address=10.214.0.1 protocol=udp dst-port=1812,1813 out-interface=ISPBillingVPN action=masquerade comment="Portal fallback to billing RADIUS"
+```
+
+2. **Turn the fallback on** (on the server). It asks for the old RADIUS address, ports and the secret it expects from
+   your routers (the one in the router's current `/radius` entry), and optionally the NAS-IP-Address it knows your
+   router by:
+
+```bash
+cd /opt/isp-portal && bash deploy/radius/set-fallback.sh
+```
+
+3. **Test it before touching a router** with a customer that is only in the old system: `radtest <user> <password>
+   127.0.0.1 0 testing123` inside the FreeRADIUS container must return Access-Accept, and a wrong password
+   Access-Reject.
+4. **Point the router at the portal**: add the portal's RADIUS entry *before* the old one, so the old one stays as a
+   backup if the portal is unreachable. Add the router in **Routers (NAS)** and restart FreeRADIUS.
+5. Move customers over (import, or **Move to this portal** on their ONT). When nobody is left on the old system:
+   `bash deploy/radius/set-fallback.sh --off`.
+
 ### Routers at other sites: WireGuard tunnel
 
 Branch MikroTiks that can't reach the server directly connect to it through WireGuard (RouterOS 7.1 or newer). Each
