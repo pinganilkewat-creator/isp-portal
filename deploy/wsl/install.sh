@@ -3,6 +3,7 @@
 #
 #   From a git clone:      cd isp-portal && bash deploy/wsl/install.sh
 #   Downloaded from a Mac: curl -fsSL http://<mac-ip>:8099/install.sh | PC_IP=<pc-wifi-ip> bash
+#   Unattended (no screen): ADMIN_LOGIN_FILE=/root/isp-first-login.txt bash deploy/wsl/install.sh
 #
 # What it sets up (all inside Ubuntu, in ~/isp-portal):
 #   - Docker with MariaDB and FreeRADIUS (the same containers as the Linux server install)
@@ -33,7 +34,7 @@ IS_WSL=0
 grep -qiE 'microsoft|wsl' /proc/version && IS_WSL=1
 
 say "Checking sudo (enter your Ubuntu password if asked)"
-sudo -v < /dev/tty || die "sudo is needed to install Docker and Node.js."
+sudo -n true 2>/dev/null || sudo -v < /dev/tty || die "sudo is needed to install Docker and Node.js."
 # Keep sudo alive while the script runs.
 ( while true; do sudo -n true; sleep 50; done ) 2>/dev/null & SUDO_KEEP=$!
 trap 'kill $SUDO_KEEP 2>/dev/null || true' EXIT
@@ -234,13 +235,19 @@ $(printf '\033[1;32m')================  ISP portal installed  ================$(
 
 EOF
 if [ -n "$NEW_ADMIN_PASSWORD" ]; then
-  # Straight to the screen, not the install log.
-  cat > /dev/tty <<EOF
+  if [ -n "${ADMIN_LOGIN_FILE:-}" ]; then
+    # Unattended install (e.g. run over SSH): keep the login in a root-only file instead of on screen.
+    printf 'First sign-in: admin@example.test\nPassword: %s\nChange it after signing in (My security), then delete this file.\n' "$NEW_ADMIN_PASSWORD" | sudo install -m 600 -o root -g root /dev/stdin "$ADMIN_LOGIN_FILE"
+    echo "  First sign-in:    admin@example.test, password saved in $ADMIN_LOGIN_FILE (root only)"
+  else
+    # Straight to the screen, not the install log.
+    cat > /dev/tty <<EOF
   First sign-in:    admin@example.test
   Password:         ${NEW_ADMIN_PASSWORD}
   Write it down now: it isn't saved anywhere. Change it after signing in (My security).
 
 EOF
+  fi
 fi
 if [ "$IS_WSL" = 0 ]; then
   cat <<'EOF'
