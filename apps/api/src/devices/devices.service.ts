@@ -35,8 +35,7 @@ import {
   wifiPaths,
   wifiSecurityValues,
   type InformBucket,
-  type WifiSecurity,
-} from '@isp/shared';
+  type WifiSecurity, MANAGEMENT_SERVER_PARAM, managementWanReason } from '@isp/shared';
 import { AuditService } from '../audit/audit.service';
 import type { AuthUser } from '../auth/types';
 import { AcsError, type AcsTask } from '../lib/genieacs/client';
@@ -56,8 +55,10 @@ export interface DeviceSettings {
   onlineMinutes: number;
   /** How often the background sync copies GenieACS into the portal */
   syncMinutes: number;
+  /** VLAN of the TR-069 management WAN; null = recognise it by its service list or name only */
+  managementVlan: number | null;
 }
-export const DEFAULT_DEVICE_SETTINGS: DeviceSettings = { offlineAfterHours: 2, onlineMinutes: 5, syncMinutes: 5 };
+export const DEFAULT_DEVICE_SETTINGS: DeviceSettings = { offlineAfterHours: 2, onlineMinutes: 5, syncMinutes: 5, managementVlan: null };
 const SETTINGS_KEY = 'devices.settings';
 const READING_EVERY_MS = 30 * 60_000;
 const PATH_RE = /^[A-Za-z0-9_\-]+(\.[A-Za-z0-9_\-]+)*\.?$/;
@@ -127,7 +128,8 @@ export class DevicesService {
     if (!(s.offlineAfterHours >= 0.25 && s.offlineAfterHours <= 168)) throw new BadRequestException('Use 15 minutes to 7 days');
     if (!(Number.isInteger(s.onlineMinutes) && s.onlineMinutes >= 1 && s.onlineMinutes <= 1440)) throw new BadRequestException('Online window: 1 to 1440 minutes');
     if (!(Number.isInteger(s.syncMinutes) && s.syncMinutes >= 1 && s.syncMinutes <= 1440)) throw new BadRequestException('Sync interval: 1 to 1440 minutes');
-    s = { offlineAfterHours: s.offlineAfterHours, onlineMinutes: s.onlineMinutes, syncMinutes: s.syncMinutes };
+    if (s.managementVlan !== null && validateVlan(s.managementVlan)) throw new BadRequestException(`Management VLAN: ${validateVlan(s.managementVlan)}`);
+    s = { offlineAfterHours: s.offlineAfterHours, onlineMinutes: s.onlineMinutes, syncMinutes: s.syncMinutes, managementVlan: s.managementVlan ?? null };
     await this.prisma.setting.upsert({ where: { key: SETTINGS_KEY }, update: { value: { ...s }, updatedById: actor.id }, create: { key: SETTINGS_KEY, value: { ...s }, updatedById: actor.id } });
     await this.audit.log({ actor, action: 'settings.devices', meta: { ...s }, ip });
     return s;
@@ -426,6 +428,7 @@ export class DevicesService {
           { base: 'InternetGatewayDevice.WANDevice.*.WANConnectionDevice.*.WANIPConnection.*', user: null, ip: 'ExternalIPAddress', kind: 'ip' as const },
         ];
     const roots = tr181 ? ['Device.PPP', 'Device.Ethernet', 'Device.IP'] : ['InternetGatewayDevice.WANDevice'];
+    const { managementVlan } = await this.getSettings();
     const doc = await this.acs.acs.getDevice(d.acsId, roots);
     if (!doc) return [];
     const out: WanConnection[] = [];
@@ -439,7 +442,7 @@ export class DevicesService {
         const refs = tr181 ? String(readParam(doc, `${base}.LowerLayers`) ?? '').split(',').map((x) => x.trim()).filter(Boolean) : [];
         const vlanPath = d.profile?.wanVlanPath ? resolveIndexedPath(d.profile.wanVlanPath, base, refs) : null;
         const vlanRaw = vlanPath ? readParam(doc, vlanPath) : undefined;
-        out.push({
+        const conn = {
           path: base,
           kind: p.kind,
           username: str(users.find((u) => u.path.startsWith(`${base}.`))?.value),
@@ -455,7 +458,9 @@ export class DevicesService {
           name: str(readParam(doc, `${base}.Name`) ?? readParam(doc, `${base}.Alias`)),
           dns: str(readParam(doc, `${base}.DNSServers`)),
           status: str(readParam(doc, `${base}.ConnectionStatus`) ?? readParam(doc, `${base}.Status`)),
-        });
+        } as Omit<WanConnection, 'management' | 'managementSharesInternet'>;
+        const management = managementWanReason(conn, managementVlan);
+        out.push({ ...conn, management, managementSharesInternet: Boolean(management && conn.services && /INTERNET/i.test(conn.services)) });
       }
     }
     return out;
@@ -609,6 +614,7 @@ export class DevicesService {
         return { name: 'download', file: input.fileId, fileType: '1 Firmware Upgrade Image' };
       case 'setParameter':
         if (!PATH_RE.test(input.path) || input.path.endsWith('.')) throw new BadRequestException('Enter a full parameter path');
+        await this.assertNotManagementParam(d, input.path, input.value);
         return { name: 'setParameterValues', parameterValues: [[input.path, input.value, input.valueType]] };
       case 'wifi': {
         const ssidPath = input.band === '5' ? p?.wifi5SsidPath : p?.wifi24SsidPath;
@@ -659,9 +665,36 @@ export class DevicesService {
   }
 
   /** VLAN and PPPoE login for one WAN connection, checked against what GenieACS knows about this ONT. */
+  /**
+   * Refuses a raw parameter write that could cut the ONT off from GenieACS: the ACS address or logins, anything
+   * under the TR-069 management WAN, or moving another connection onto the management VLAN.
+   */
+  private async assertNotManagementParam(d: Device & { profile: DeviceProfile | null }, path: string, value: string) {
+    if (MANAGEMENT_SERVER_PARAM.test(path)) throw new BadRequestException('The ACS address and TR-069 logins are set by the OLT profile; changing them here would lose this ONT');
+    if (!/WAN|PPP|VLAN|Ethernet|\.IP\./i.test(path)) return;
+    const conns = await this.wanConnections(d);
+    const { managementVlan } = await this.getSettings();
+    for (const c of conns.filter((x) => x.management)) {
+      const wcd = c.path.startsWith('InternetGatewayDevice.') ? c.path.split('.').slice(0, 5).join('.') : c.path;
+      if (path.startsWith(`${wcd}.`) || path === c.vlanPath) throw new BadRequestException(`That parameter belongs to the TR-069 management connection (${c.management}); changing it could cut the ONT off from GenieACS`);
+    }
+    if (managementVlan && /vlan/i.test(path) && Number(value) === managementVlan) throw new BadRequestException(`VLAN ${managementVlan} is the TR-069 management VLAN; don't put other connections on it`);
+  }
+
   private async buildWanTask(d: Device & { profile: DeviceProfile | null }, input: Extract<TaskInput, { type: 'wan' }>): Promise<AcsTask> {
     const conn = (await this.wanConnections(d)).find((c) => c.path === input.connection);
     if (!conn) throw new BadRequestException('That WAN connection is not on this ONT (sync it and try again)');
+    const { managementVlan } = await this.getSettings();
+    if (conn.management) {
+      const touched = (['vlan', 'enabled', 'connectionType', 'services', 'nat', 'dns', 'name'] as const).filter((k) => input[k] !== undefined);
+      const login = input.username !== undefined || input.password !== undefined || Boolean(input.useCustomerLogin);
+      if (touched.length || (login && !conn.managementSharesInternet)) {
+        throw new BadRequestException(`This is the TR-069 management connection (${conn.management}). Changing it could cut the ONT off from GenieACS, so the portal doesn't; change it in the OLT's ONT profile.`);
+      }
+    } else if (managementVlan && input.vlan === managementVlan) {
+      throw new BadRequestException(`VLAN ${managementVlan} is the TR-069 management VLAN; don't put other connections on it`);
+    }
+    if (input.services !== undefined && /TR069/i.test(input.services) && !conn.management) throw new BadRequestException("Don't add TR069 to another connection's service list; the ONT has its management connection already");
     let { username, password } = input;
     if (input.useCustomerLogin) {
       if (!d.customerId) throw new BadRequestException('Link this ONT to a customer first');

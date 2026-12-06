@@ -14,7 +14,7 @@ const randomPassword = () => Array.from(crypto.getRandomValues(new Uint32Array(1
  */
 export function MoveToPortal({ d, onDone }: { d: DeviceDetail; onDone(): void }) {
   const { api, can } = useStaff();
-  const pppConns = d.wanConnections.filter((w) => w.kind === 'ppp' && w.canSetLogin);
+  const pppConns = d.wanConnections.filter((w) => w.kind === 'ppp' && w.canSetLogin && (!w.management || w.managementSharesInternet));
   const [connection, setConnection] = useState(pppConns[0]?.path ?? '');
   const [mode, setMode] = useState<'new' | 'existing'>('new');
   const clash = d.portal === 'clash';

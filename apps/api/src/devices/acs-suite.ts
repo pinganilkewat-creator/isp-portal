@@ -6,7 +6,7 @@
 import { BadRequestException, Body, Controller, Delete, Get, HttpCode, Injectable, Logger, NotFoundException, Param, Post, Put, Query, Req } from '@nestjs/common';
 import { Prisma } from '@prisma/client';
 import { Type } from 'class-transformer';
-import { ArrayMaxSize, ArrayMinSize, IsArray, IsBoolean, IsIn, IsInt, IsNumber, IsObject, IsOptional, IsString, Matches, Max, MaxLength, Min } from 'class-validator';
+import { ArrayMaxSize, ArrayMinSize, IsArray, IsBoolean, IsIn, IsInt, IsNumber, IsObject, IsOptional, IsString, Matches, Max, MaxLength, Min, ValidateIf } from 'class-validator';
 import type { Request } from 'express';
 import {
   ACS_TAG_RE,
@@ -465,6 +465,9 @@ export class AcsSuiteService {
     if (d.dataModel === 'TR181' || d.profile?.dataModel === 'TR181') throw new BadRequestException('Adding WAN connections is supported on TR-098 ONTs (InternetGatewayDevice.*) only');
     if (!(WAN_CONNECTION_TYPES[input.kind] as readonly string[]).includes(input.connectionType)) throw new BadRequestException(`Connection type: ${WAN_CONNECTION_TYPES[input.kind].join(' or ')}`);
     if (input.vlan !== undefined && validateVlan(input.vlan)) throw new BadRequestException(validateVlan(input.vlan)!);
+    const { managementVlan } = await this.devices.getSettings();
+    if (managementVlan && input.vlan === managementVlan) throw new BadRequestException(`VLAN ${managementVlan} is the TR-069 management VLAN; the ONT already has its management connection there`);
+    if (input.services !== undefined && /TR069/i.test(input.services)) throw new BadRequestException("Don't add another TR069 connection; the ONT has its management connection already");
     if (input.services !== undefined && !/^[A-Z0-9_]{1,40}$/.test(input.services)) throw new BadRequestException('Service list like INTERNET or TR069_INTERNET');
     if (input.name !== undefined && !/^[\w.-]{1,64}$/.test(input.name)) throw new BadRequestException('Name: letters, numbers, dots, dashes, underscores');
     let { username, password } = input;
@@ -521,7 +524,7 @@ export class AcsSuiteService {
     const conns = await this.devices.wanConnections(d);
     const conn = conns.find((c) => c.path === path);
     if (!conn) throw new BadRequestException('That WAN connection is not on this ONT (sync it and try again)');
-    if (conn.services && /TR069/.test(conn.services)) throw new BadRequestException('This connection carries TR069: removing it would cut the ONT off from GenieACS');
+    if (conn.management) throw new BadRequestException(`This is the TR-069 management connection (${conn.management}): removing it would cut the ONT off from GenieACS`);
     const wcd = path.split('.').slice(0, 5).join('.');
     const siblings = conns.filter((c) => c.path.startsWith(`${wcd}.`));
     const target = siblings.length <= 1 ? wcd : path;
@@ -694,7 +697,7 @@ export class AcsSuiteService {
   async getSettings(): Promise<AcsSettingsDto> {
     const [s, last] = await Promise.all([this.devices.getSettings(), this.lastSync()]);
     const c = this.acs.connection();
-    return { url: c.url, username: c.username, passwordSet: c.passwordSet, fromEnv: c.fromEnv, syncMinutes: s.syncMinutes, onlineMinutes: s.onlineMinutes, offlineAfterHours: s.offlineAfterHours, lastSyncAt: last.at, lastSyncError: last.error };
+    return { url: c.url, username: c.username, passwordSet: c.passwordSet, fromEnv: c.fromEnv, syncMinutes: s.syncMinutes, onlineMinutes: s.onlineMinutes, offlineAfterHours: s.offlineAfterHours, managementVlan: s.managementVlan, lastSyncAt: last.at, lastSyncError: last.error };
   }
 
   async saveSettings(actor: AuthUser, d: SaveSettingsDto, ip: string | null) {
@@ -703,7 +706,7 @@ export class AcsSuiteService {
       await this.acs.save({ url: d.url, username: d.username ?? '', password: d.password }, actor.id);
       await this.audit.log({ actor, action: 'acs.connection', meta: { url: d.url, username: d.username, passwordChanged: d.password !== undefined }, ip });
     }
-    await this.devices.setSettings(actor, { offlineAfterHours: d.offlineAfterHours, onlineMinutes: d.onlineMinutes, syncMinutes: d.syncMinutes } as never, ip);
+    await this.devices.setSettings(actor, { offlineAfterHours: d.offlineAfterHours, onlineMinutes: d.onlineMinutes, syncMinutes: d.syncMinutes, managementVlan: d.managementVlan } as never, ip);
     return this.getSettings();
   }
 
@@ -780,6 +783,8 @@ class SaveSettingsDto {
   @IsOptional() @IsInt() @Min(1) @Max(1440) syncMinutes?: number;
   @IsOptional() @IsInt() @Min(1) @Max(1440) onlineMinutes?: number;
   @IsOptional() @IsNumber() @Min(0.25) @Max(168) offlineAfterHours?: number;
+  /** null clears it */
+  @IsOptional() @ValidateIf((_, v) => v !== null) @IsInt() @Min(1) @Max(4094) managementVlan?: number | null;
 }
 class TestDto {
   @IsOptional() @IsString() @MaxLength(255) url?: string;

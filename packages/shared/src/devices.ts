@@ -317,6 +317,24 @@ export interface WanConnection {
   name: string | null;
   dns: string | null;
   status: string | null;
+  /**
+   * Set when this is the ONT's TR-069 management connection (the one GenieACS reaches it through), with the reason.
+   * The portal refuses changes that could cut the ONT off from GenieACS.
+   */
+  management: string | null;
+  /** Management connection that also carries internet (e.g. TR069_INTERNET): its PPPoE login may still change */
+  managementSharesInternet: boolean;
+}
+
+/** ACS address and login on the ONT: changing these from the portal would lose the ONT. */
+export const MANAGEMENT_SERVER_PARAM = /\.ManagementServer\.(URL|Username|Password|ConnectionRequestUsername|ConnectionRequestPassword)$/;
+
+/** Why a WAN connection is the TR-069 management one, or null. */
+export function managementWanReason(c: { services: string | null; name: string | null; vlan: number | null }, managementVlan: number | null): string | null {
+  if (c.services && /TR069/i.test(c.services)) return `its service list is ${c.services}`;
+  if (c.name && /tr[-_ ]?069|cwmp/i.test(c.name)) return `its name is ${c.name}`;
+  if (managementVlan && c.vlan === managementVlan) return `it is on the TR-069 management VLAN ${managementVlan}`;
+  return null;
 }
 
 export const validateVlan = (v: number): string | null => (Number.isInteger(v) && v >= 1 && v <= 4094 ? null : 'VLAN ID must be a whole number from 1 to 4094');
@@ -517,6 +535,8 @@ export interface AcsSettingsDto {
   syncMinutes: number;
   onlineMinutes: number;
   offlineAfterHours: number;
+  /** VLAN of the TR-069 management WAN (e.g. 881); the portal won't change WANs on it or move others onto it */
+  managementVlan: number | null;
   lastSyncAt: string | null;
   lastSyncError: string | null;
 }

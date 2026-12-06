@@ -394,10 +394,10 @@ function SettingsTab() {
   const { api, can } = useStaff();
   const qc = useQueryClient();
   const s = useQuery({ queryKey: ['acs-settings'], queryFn: () => api.get<AcsSettingsDto>('/acs/settings') });
-  const [f, setF] = useState<{ url: string; username: string; password: string; syncMinutes: string; onlineMinutes: string; offlineAfterHours: string } | null>(null);
-  const v = f ?? (s.data ? { url: s.data.url, username: s.data.username, password: '', syncMinutes: String(s.data.syncMinutes), onlineMinutes: String(s.data.onlineMinutes), offlineAfterHours: String(s.data.offlineAfterHours) } : null);
+  const [f, setF] = useState<{ url: string; username: string; password: string; syncMinutes: string; onlineMinutes: string; offlineAfterHours: string; managementVlan: string } | null>(null);
+  const v = f ?? (s.data ? { url: s.data.url, username: s.data.username, password: '', syncMinutes: String(s.data.syncMinutes), onlineMinutes: String(s.data.onlineMinutes), offlineAfterHours: String(s.data.offlineAfterHours), managementVlan: s.data.managementVlan === null ? '' : String(s.data.managementVlan) } : null);
   const save = useMutation({
-    mutationFn: () => api.put<AcsSettingsDto>('/acs/settings', { url: v!.url.trim(), username: v!.username, ...(v!.password ? { password: v!.password } : {}), syncMinutes: Number(v!.syncMinutes), onlineMinutes: Number(v!.onlineMinutes), offlineAfterHours: Number(v!.offlineAfterHours) }),
+    mutationFn: () => api.put<AcsSettingsDto>('/acs/settings', { url: v!.url.trim(), username: v!.username, ...(v!.password ? { password: v!.password } : {}), syncMinutes: Number(v!.syncMinutes), onlineMinutes: Number(v!.onlineMinutes), offlineAfterHours: Number(v!.offlineAfterHours), managementVlan: v!.managementVlan.trim() ? Number(v!.managementVlan) : null }),
     onSuccess: () => { setF(null); void qc.invalidateQueries(); },
   });
   const test = useMutation({ mutationFn: () => api.post<{ ok: boolean; error: string | null }>('/acs/settings/test', { url: v!.url.trim(), username: v!.username, ...(v!.password ? { password: v!.password } : {}) }) });
@@ -426,6 +426,9 @@ function SettingsTab() {
           </Field>
           <Field label="Offline alert after (hours)" htmlFor="acs-off" hint="Customer 'router offline' notices and staff alerts">
             <Input id="acs-off" type="number" min="0.25" step="0.25" disabled={!admin} value={v.offlineAfterHours} onChange={(e) => set('offlineAfterHours', e.target.value)} />
+          </Field>
+          <Field label="TR-069 management VLAN" htmlFor="acs-mvlan" hint="e.g. 881. WANs on it are locked, and no other WAN can be moved onto it. Empty: recognised by the TR069 service list or name only">
+            <Input id="acs-mvlan" type="number" min="1" max="4094" disabled={!admin} value={v.managementVlan} onChange={(e) => set('managementVlan', e.target.value)} placeholder="Not set" />
           </Field>
         </div>
         <p className="mt-3 text-sm text-slate-600 dark:text-slate-400">

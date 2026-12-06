@@ -24,7 +24,7 @@ import {
 } from '@isp/shared';
 import { Alert, Button, Card, errorMessage, Field, Input, OpticalChart, OpticalReading, Select } from '@isp/ui';
 import { useMutation, useQuery, useQueryClient } from '@tanstack/react-query';
-import { ArrowLeft, Power, RefreshCw, RotateCcw, X } from 'lucide-react';
+import { ArrowLeft, Power, RefreshCw, RotateCcw, X, Lock } from 'lucide-react';
 import { useState, type FormEvent } from 'react';
 import { Link, useParams } from 'react-router';
 import { Badge, Checkbox, KeyValue, OnlineDot, useStaff } from '../../components/ui';
@@ -172,7 +172,7 @@ function Wifi({ d, onTask }: { d: DeviceDetail; onTask(t: DeviceTaskDto): void }
 function Wan({ d, onTask }: { d: DeviceDetail; onTask(t: DeviceTaskDto): void }) {
   const { api } = useStaff();
   const conns = d.wanConnections;
-  const [path, setPath] = useState(conns.find((c) => c.kind === 'ppp')?.path ?? conns[0]?.path ?? '');
+  const [path, setPath] = useState(conns.find((c) => c.kind === 'ppp' && !c.management)?.path ?? conns.find((c) => !c.management)?.path ?? conns[0]?.path ?? '');
   const blank = { vlan: '', username: '', password: '', useCustomer: false, nat: '', enabled: '', connectionType: '', services: '', dns: '', name: '' };
   const [f, setF] = useState(blank);
   const [adding, setAdding] = useState(false);
@@ -206,6 +206,8 @@ function Wan({ d, onTask }: { d: DeviceDetail; onTask(t: DeviceTaskDto): void })
         {d.dataModel !== 'TR181' && (adding ? <AddWan d={d} onDone={() => setAdding(false)} /> : <Button size="sm" variant="secondary" onClick={() => setAdding(true)}>Add WAN connection</Button>)}
       </div>
     );
+  const lk = Boolean(c.management);
+  const lkLogin = lk && !c.managementSharesInternet;
   const changes = Boolean(f.vlan || f.useCustomer || f.username || f.password || f.nat || f.enabled || f.connectionType || f.services || f.dns || f.name);
   function submit(e: FormEvent) {
     e.preventDefault();
@@ -221,7 +223,7 @@ function Wan({ d, onTask }: { d: DeviceDetail; onTask(t: DeviceTaskDto): void })
       {conns.length > 1 && (
         <Field label="Connection" htmlFor="wan-conn">
           <Select id="wan-conn" value={path} onChange={(e) => setPath(e.target.value)}>
-            {conns.map((w) => <option key={w.path} value={w.path}>{w.name ? `${w.name} · ` : ''}{w.kind === 'ppp' ? `PPPoE ${w.username ?? ''}` : 'IP (DHCP/static)'}{w.vlan !== null ? ` · VLAN ${w.vlan}` : ''} · {w.ip ?? 'no IP'}</option>)}
+            {conns.map((w) => <option key={w.path} value={w.path}>{w.management ? '🔒 TR-069 · ' : ''}{w.name ? `${w.name} · ` : ''}{w.kind === 'ppp' ? `PPPoE ${w.username ?? ''}` : 'IP (DHCP/static)'}{w.vlan !== null ? ` · VLAN ${w.vlan}` : ''} · {w.ip ?? 'no IP'}</option>)}
           </Select>
         </Field>
       )}
@@ -236,36 +238,43 @@ function Wan({ d, onTask }: { d: DeviceDetail; onTask(t: DeviceTaskDto): void })
         ]}
       />
       <span className="block break-all font-mono text-xs text-slate-400">{c.path}</span>
+      {c.management && (
+        <Alert tone="info">
+          <Lock size={14} className="mr-1 inline" aria-hidden />
+          This is the ONT's TR-069 management connection ({c.management}). GenieACS reaches the ONT through it, so the
+          portal won't change or remove it{c.managementSharesInternet ? ', except the PPPoE login it shares with internet' : ''}. Change it in the OLT's ONT profile.
+        </Alert>
+      )}
       {(err || save.error) && <Alert>{err ?? errorMessage(save.error)}</Alert>}
       <div className="grid gap-3 sm:grid-cols-2">
         <Field label="New VLAN ID" htmlFor="wan-vlan" hint={c.vlanPath ? undefined : 'No VLAN path in the vendor profile'}>
-          <Input id="wan-vlan" type="number" min="1" max="4094" disabled={!c.vlanPath} value={f.vlan} onChange={(e) => setF({ ...f, vlan: e.target.value })} placeholder="Keep" />
+          <Input id="wan-vlan" type="number" min="1" max="4094" disabled={!c.vlanPath || lk} value={f.vlan} onChange={(e) => setF({ ...f, vlan: e.target.value })} placeholder="Keep" />
         </Field>
         <Field label="Connection" htmlFor="wan-en">
-          <Select id="wan-en" value={f.enabled} onChange={(e) => setF({ ...f, enabled: e.target.value })}>
+          <Select id="wan-en" disabled={lk} value={f.enabled} onChange={(e) => setF({ ...f, enabled: e.target.value })}>
             <option value="">Keep</option>
             <option value="on">Enabled</option>
             <option value="off">Disabled</option>
           </Select>
         </Field>
         <Field label="Connection type" htmlFor="wan-type">
-          <Select id="wan-type" value={f.connectionType} onChange={(e) => setF({ ...f, connectionType: e.target.value })}>
+          <Select id="wan-type" disabled={lk} value={f.connectionType} onChange={(e) => setF({ ...f, connectionType: e.target.value })}>
             <option value="">Keep</option>
             {WAN_CONNECTION_TYPES[c.kind].map((t) => <option key={t} value={t}>{t}</option>)}
           </Select>
         </Field>
         <Field label="Services" htmlFor="wan-svc" hint={c.servicesPath ? undefined : 'Not on this ONT'}>
-          <Select id="wan-svc" value={f.services} disabled={!c.servicesPath} onChange={(e) => setF({ ...f, services: e.target.value })}>
+          <Select id="wan-svc" value={f.services} disabled={!c.servicesPath || lk} onChange={(e) => setF({ ...f, services: e.target.value })}>
             <option value="">Keep</option>
             {WAN_SERVICES.map((t) => <option key={t} value={t}>{t}</option>)}
           </Select>
         </Field>
         <Field label="DNS servers" htmlFor="wan-dns" hint="Comma separated; - for automatic">
-          <Input id="wan-dns" value={f.dns} onChange={(e) => setF({ ...f, dns: e.target.value.replace(/\s/g, '') })} placeholder="Keep" />
+          <Input id="wan-dns" disabled={lk} value={f.dns} onChange={(e) => setF({ ...f, dns: e.target.value.replace(/\s/g, '') })} placeholder="Keep" />
         </Field>
-        <Field label="Name" htmlFor="wan-name"><Input id="wan-name" value={f.name} onChange={(e) => setF({ ...f, name: e.target.value.trim() })} placeholder="Keep" /></Field>
+        <Field label="Name" htmlFor="wan-name"><Input id="wan-name" disabled={lk} value={f.name} onChange={(e) => setF({ ...f, name: e.target.value.trim() })} placeholder="Keep" /></Field>
         <Field label="NAT" htmlFor="wan-nat" hint={d.dataModel === 'TR181' ? 'TR-181: use the parameter tree' : undefined}>
-          <Select id="wan-nat" value={f.nat} disabled={d.dataModel === 'TR181'} onChange={(e) => setF({ ...f, nat: e.target.value })}>
+          <Select id="wan-nat" value={f.nat} disabled={d.dataModel === 'TR181' || lk} onChange={(e) => setF({ ...f, nat: e.target.value })}>
             <option value="">Keep</option>
             <option value="on">On</option>
             <option value="off">Off (bridge/public IP)</option>
@@ -274,15 +283,15 @@ function Wan({ d, onTask }: { d: DeviceDetail; onTask(t: DeviceTaskDto): void })
         {c.kind === 'ppp' && (
           <>
             <Field label="New PPPoE username" htmlFor="wan-user">
-              <Input id="wan-user" autoCapitalize="none" spellCheck={false} disabled={f.useCustomer} value={f.username} onChange={(e) => setF({ ...f, username: e.target.value.trim() })} placeholder="Keep" />
+              <Input id="wan-user" autoCapitalize="none" spellCheck={false} disabled={f.useCustomer || lkLogin} value={f.username} onChange={(e) => setF({ ...f, username: e.target.value.trim() })} placeholder="Keep" />
             </Field>
             <Field label="New PPPoE password" htmlFor="wan-pw" hint={c.canSetLogin ? undefined : 'No password path in the vendor profile'}>
-              <Input id="wan-pw" autoComplete="off" disabled={f.useCustomer || !c.canSetLogin} value={f.password} onChange={(e) => setF({ ...f, password: e.target.value })} placeholder="Keep" />
+              <Input id="wan-pw" autoComplete="off" disabled={f.useCustomer || !c.canSetLogin || lkLogin} value={f.password} onChange={(e) => setF({ ...f, password: e.target.value })} placeholder="Keep" />
             </Field>
           </>
         )}
       </div>
-      {c.kind === 'ppp' && c.canSetLogin && d.customerId && (
+      {c.kind === 'ppp' && c.canSetLogin && d.customerId && !lkLogin && (
         <Checkbox id="wan-cust" label={`Use ${d.customerName ?? 'the customer'}'s PPPoE username and password from their account`} checked={f.useCustomer} onChange={(v) => setF({ ...f, useCustomer: v, username: '', password: '' })} />
       )}
       {c.kind === 'ppp' && <p className="text-xs text-slate-500">The username and password must match the customer's account in RADIUS, or the ONT won't get online.</p>}
@@ -296,8 +305,8 @@ function Wan({ d, onTask }: { d: DeviceDetail; onTask(t: DeviceTaskDto): void })
               size="sm"
               variant="danger"
               loading={remove.isPending}
-              disabled={Boolean(c.services && /TR069/.test(c.services))}
-              title={c.services && /TR069/.test(c.services) ? 'Carries TR069: removing it would cut the ONT off from GenieACS' : undefined}
+              disabled={lk}
+              title={lk ? 'TR-069 management connection: removing it would cut the ONT off from GenieACS' : undefined}
               onClick={() => confirm(`Remove ${c.name ?? c.path}? The customer loses this connection right away.`) && remove.mutate()}
             >
               Remove this connection
